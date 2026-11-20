@@ -61,11 +61,12 @@ avoids spawning helper processes. It also adds a text-only system memory
 segment:
 
 ```
-CPU:[...] RAM:11.1G/755G SWAP:0.0G/2G GPU:[...]
+CPU:[...] RAM:11.1G/755G MMAP:271.1G GPU:[...]
 ```
 
-RAM is `MemTotal - MemAvailable`, shown in GiB. SWAP is shown only when swap
-is configured. Set `FOUR_LINES_RAM=0` to hide both.
+RAM is `MemTotal - MemAvailable`, shown in GiB. `MMAP` is the system-wide
+`Mapped` value from `/proc/meminfo` (file-backed mappings), also shown in
+GiB. It is not a sum of per-process RSS. Set `FOUR_LINES_RAM=0` to hide both.
 
 ```sh
 ./fourlines.py
@@ -85,7 +86,7 @@ No third-party packages are required.
 |----------|---------|---------|
 | `FOUR_LINES_WIDTH` | `6` | GPU chart width in characters (2 dots per character) |
 | `FOUR_LINES_CPU` | `1` | Set to `0` to hide the CPU chart |
-| `FOUR_LINES_RAM` | `1` | Python only: set to `0` to hide the RAM/SWAP text |
+| `FOUR_LINES_RAM` | `1` | Python only: set to `0` to hide the RAM/MMAP text |
 | `FOUR_LINES_CPU_WIDTH` | `2` | CPU block width in characters (2 dots per character) |
 | `FOUR_LINES_CPU_SAMPLE_MS` | `200` | CPU sampling window in milliseconds |
 | `FOUR_LINES_TEMP_MIN` | `30` | Temperature mapped to an empty bar |

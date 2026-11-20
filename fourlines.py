@@ -4,10 +4,11 @@
 Python port of fourlines.sh with an additional text-only system memory
 segment:
 
-    CPU:[<blocks>] RAM:<used>/<total> [SWAP:<used>/<total>] GPU:[...]
+    CPU:[<blocks>] RAM:<used>/<total> MMAP:<mapped> GPU:[...]
 
-RAM uses `MemTotal - MemAvailable` and is shown in GiB. SWAP is shown only
-when the system has swap configured.
+RAM uses `MemTotal - MemAvailable` and is shown in GiB. MMAP is the
+system-wide `Mapped` value from /proc/meminfo (file-backed mappings), also
+shown in GiB.
 
 CPU: one horizontal line per SMT thread, grouped into blocks of four lines.
 Each block is FOUR_LINES_CPU_WIDTH characters wide (default 2 => 4 levels per
@@ -20,7 +21,7 @@ value from 0 to 100%. All values come from sysfs, so no root is needed.
 Tunables (environment variables):
   FOUR_LINES_WIDTH          GPU chart width in characters (default 6 => 12 levels)
   FOUR_LINES_CPU            set to 0 to hide the CPU chart (default 1)
-  FOUR_LINES_RAM            set to 0 to hide the RAM/SWAP text (default 1)
+  FOUR_LINES_RAM            set to 0 to hide the RAM/MMAP text (default 1)
   FOUR_LINES_CPU_WIDTH      CPU block width in characters (default 2 => 4 levels)
   FOUR_LINES_CPU_SAMPLE_MS  CPU sampling window in milliseconds (default 200)
   FOUR_LINES_TEMP_MIN       temperature mapped to an empty bar (default 30 C)
@@ -99,16 +100,11 @@ class GpuSnapshot:
 class MemorySnapshot:
     total_kib: int
     available_kib: int
-    swap_total_kib: int
-    swap_free_kib: int
+    mapped_kib: int | None
 
     @property
     def used_kib(self) -> int:
         return max(0, self.total_kib - self.available_kib)
-
-    @property
-    def swap_used_kib(self) -> int:
-        return max(0, self.swap_total_kib - self.swap_free_kib)
 
 
 def _unsigned_env(name: str, default: int, minimum: int) -> int:
@@ -350,7 +346,7 @@ def read_meminfo(path: str = "/proc/meminfo") -> dict[str, int]:
 
 
 def collect_memory(path: str = "/proc/meminfo") -> MemorySnapshot | None:
-    """Collect system RAM and swap usage from /proc/meminfo."""
+    """Collect system RAM and mapped usage from /proc/meminfo."""
     info = read_meminfo(path)
     total = info.get("MemTotal", 0)
     if total <= 0:
@@ -368,9 +364,10 @@ def collect_memory(path: str = "/proc/meminfo") -> MemorySnapshot | None:
         )
     available = max(0, min(total, available))
 
-    swap_total = max(0, info.get("SwapTotal", 0))
-    swap_free = max(0, min(swap_total, info.get("SwapFree", 0)))
-    return MemorySnapshot(total, available, swap_total, swap_free)
+    mapped = info.get("Mapped")
+    if mapped is not None:
+        mapped = max(0, min(total, mapped))
+    return MemorySnapshot(total, available, mapped)
 
 
 def render(
@@ -389,10 +386,9 @@ def render(
         total = _format_gib(memory.total_kib)
         segments.append(f"RAM:{used}/{total}")
 
-        if memory.swap_total_kib > 0:
-            swap_used = _format_gib(memory.swap_used_kib, decimals=1)
-            swap_total = _format_gib(memory.swap_total_kib)
-            segments.append(f"SWAP:{swap_used}/{swap_total}")
+        if memory.mapped_kib is not None:
+            mapped = _format_gib(memory.mapped_kib, decimals=1)
+            segments.append(f"MMAP:{mapped}")
 
     gpu_segments = (
         f"LOAD:{chart(config.width, gpu.load_levels)}",
