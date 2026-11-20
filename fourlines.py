@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """fourlines.py — compact CPU/GPU status for tmux status-right.
 
-Python port of fourlines.sh. It prints the same single line:
+Python port of fourlines.sh with an additional text-only system memory
+segment:
 
-    CPU:[<blocks>] GPU:[LOAD:<chart>|MEM:<chart>|TEMP:<chart>]
+    CPU:[<blocks>] RAM:<used>/<total> [SWAP:<used>/<total>] GPU:[...]
+
+RAM uses `MemTotal - MemAvailable` and is shown in GiB. SWAP is shown only
+when the system has swap configured.
 
 CPU: one horizontal line per SMT thread, grouped into blocks of four lines.
 Each block is FOUR_LINES_CPU_WIDTH characters wide (default 2 => 4 levels per
@@ -16,6 +20,7 @@ value from 0 to 100%. All values come from sysfs, so no root is needed.
 Tunables (environment variables):
   FOUR_LINES_WIDTH          GPU chart width in characters (default 6 => 12 levels)
   FOUR_LINES_CPU            set to 0 to hide the CPU chart (default 1)
+  FOUR_LINES_RAM            set to 0 to hide the RAM/SWAP text (default 1)
   FOUR_LINES_CPU_WIDTH      CPU block width in characters (default 2 => 4 levels)
   FOUR_LINES_CPU_SAMPLE_MS  CPU sampling window in milliseconds (default 200)
   FOUR_LINES_TEMP_MIN       temperature mapped to an empty bar (default 30 C)
@@ -54,6 +59,7 @@ _CPU_NAME_RE = re.compile(r"(.*?)([0-9]+)$")
 class Config:
     width: int = 6
     cpu_enabled: bool = True
+    ram_enabled: bool = True
     cpu_width: int = 2
     cpu_sample_ms: int = 200
     temp_min: int = 30
@@ -71,6 +77,7 @@ class Config:
         return cls(
             width=_unsigned_env("FOUR_LINES_WIDTH", 6, minimum=1),
             cpu_enabled=(os.environ.get("FOUR_LINES_CPU") or "1") != "0",
+            ram_enabled=(os.environ.get("FOUR_LINES_RAM") or "1") != "0",
             cpu_width=_unsigned_env("FOUR_LINES_CPU_WIDTH", 2, minimum=1),
             cpu_sample_ms=_unsigned_env("FOUR_LINES_CPU_SAMPLE_MS", 200, minimum=20),
             temp_min=temp_min,
@@ -86,6 +93,22 @@ class GpuSnapshot:
     mem_levels: tuple[int, ...]
     temp_levels: tuple[int, ...]
     debug_lines: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class MemorySnapshot:
+    total_kib: int
+    available_kib: int
+    swap_total_kib: int
+    swap_free_kib: int
+
+    @property
+    def used_kib(self) -> int:
+        return max(0, self.total_kib - self.available_kib)
+
+    @property
+    def swap_used_kib(self) -> int:
+        return max(0, self.swap_total_kib - self.swap_free_kib)
 
 
 def _unsigned_env(name: str, default: int, minimum: int) -> int:
@@ -295,11 +318,81 @@ def collect_gpu_levels(config: Config) -> GpuSnapshot:
     )
 
 
-def render(config: Config, cpu_levels: Sequence[int], gpu: GpuSnapshot) -> str:
+_KIB_PER_GIB = 1024 * 1024
+
+
+def _format_gib(kib: int, decimals: int = 0) -> str:
+    """Format a KiB value as GiB, rounded to `decimals` places."""
+    scale = 10**decimals
+    value = (max(0, kib) * scale + _KIB_PER_GIB // 2) // _KIB_PER_GIB
+    if decimals == 0:
+        return f"{value}G"
+    whole, fraction = divmod(value, scale)
+    return f"{whole}.{fraction:0{decimals}d}G"
+
+
+def read_meminfo(path: str = "/proc/meminfo") -> dict[str, int]:
+    """Read /proc/meminfo into a mapping of field name to KiB."""
+    values: dict[str, int] = {}
+    try:
+        with open(path, encoding="ascii", errors="replace") as handle:
+            for line in handle:
+                fields = line.split()
+                if len(fields) < 2 or not fields[0].endswith(":"):
+                    continue
+                try:
+                    values[fields[0][:-1]] = int(fields[1])
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    return values
+
+
+def collect_memory(path: str = "/proc/meminfo") -> MemorySnapshot | None:
+    """Collect system RAM and swap usage from /proc/meminfo."""
+    info = read_meminfo(path)
+    total = info.get("MemTotal", 0)
+    if total <= 0:
+        return None
+
+    available = info.get("MemAvailable")
+    if available is None:
+        # Fallback for kernels without MemAvailable (pre-3.14).
+        available = (
+            info.get("MemFree", 0)
+            + info.get("Buffers", 0)
+            + info.get("Cached", 0)
+            + info.get("SReclaimable", 0)
+            - info.get("Shmem", 0)
+        )
+    available = max(0, min(total, available))
+
+    swap_total = max(0, info.get("SwapTotal", 0))
+    swap_free = max(0, min(swap_total, info.get("SwapFree", 0)))
+    return MemorySnapshot(total, available, swap_total, swap_free)
+
+
+def render(
+    config: Config,
+    cpu_levels: Sequence[int],
+    memory: MemorySnapshot | None,
+    gpu: GpuSnapshot,
+) -> str:
     segments: list[str] = []
 
     if cpu_levels:
         segments.append(f"CPU:[{chart_blocks(config.cpu_width, cpu_levels)}]")
+
+    if config.ram_enabled and memory is not None:
+        used = _format_gib(memory.used_kib, decimals=1)
+        total = _format_gib(memory.total_kib)
+        segments.append(f"RAM:{used}/{total}")
+
+        if memory.swap_total_kib > 0:
+            swap_used = _format_gib(memory.swap_used_kib, decimals=1)
+            swap_total = _format_gib(memory.swap_total_kib)
+            segments.append(f"SWAP:{swap_used}/{swap_total}")
 
     gpu_segments = (
         f"LOAD:{chart(config.width, gpu.load_levels)}",
@@ -313,6 +406,7 @@ def render(config: Config, cpu_levels: Sequence[int], gpu: GpuSnapshot) -> str:
 
 def main() -> int:
     config = Config.from_env()
+    memory = collect_memory() if config.ram_enabled else None
     gpu = collect_gpu_levels(config)
 
     if config.debug and gpu.debug_lines:
@@ -324,7 +418,7 @@ def main() -> int:
     else:
         cpu_levels = []
 
-    line = render(config, cpu_levels, gpu)
+    line = render(config, cpu_levels, memory, gpu)
     # Emit UTF-8 directly so the output does not depend on the locale.
     sys.stdout.buffer.write(line.encode("utf-8") + b"\n")
     return 0

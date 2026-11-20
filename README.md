@@ -56,8 +56,16 @@ set -g status-right '#(/path/to/fourlines/fourlines.sh) %H:%M'
 ## Python version
 
 `fourlines.py` is a stdlib-only Python 3.10+ port of `fourlines.sh` with the
-same output, tunables, and defaults. It reads `/proc` and sysfs directly and
-avoids spawning helper processes.
+same CPU/GPU output and tunables. It reads `/proc` and sysfs directly and
+avoids spawning helper processes. It also adds a text-only system memory
+segment:
+
+```
+CPU:[...] RAM:11.1G/755G SWAP:0.0G/2G GPU:[...]
+```
+
+RAM is `MemTotal - MemAvailable`, shown in GiB. SWAP is shown only when swap
+is configured. Set `FOUR_LINES_RAM=0` to hide both.
 
 ```sh
 ./fourlines.py
@@ -77,6 +85,7 @@ No third-party packages are required.
 |----------|---------|---------|
 | `FOUR_LINES_WIDTH` | `6` | GPU chart width in characters (2 dots per character) |
 | `FOUR_LINES_CPU` | `1` | Set to `0` to hide the CPU chart |
+| `FOUR_LINES_RAM` | `1` | Python only: set to `0` to hide the RAM/SWAP text |
 | `FOUR_LINES_CPU_WIDTH` | `2` | CPU block width in characters (2 dots per character) |
 | `FOUR_LINES_CPU_SAMPLE_MS` | `200` | CPU sampling window in milliseconds |
 | `FOUR_LINES_TEMP_MIN` | `30` | Temperature mapped to an empty bar |
