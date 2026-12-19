@@ -4,13 +4,12 @@
 # Prints one line with a narrow per-thread CPU chart followed by the GPU
 # metrics, grouped into bracketed sections:
 #
-#   CPU:[<blocks>] GPU:[LOAD:<chart>|MEM:<chart>|TEMP:<chart>]
+#   CPU:[<bars>] GPU:[LOAD:<chart>|MEM:<chart>|TEMP:<chart>]
 #
-# CPU: one horizontal line per SMT thread, grouped into blocks of four lines.
-# Each block is FOUR_LINES_CPU_WIDTH characters wide (default 2 => 4 levels
-# per thread). Blocks are separated with "|", e.g.
+# CPU: one vertical braille column per SMT thread (2 threads per braille
+# character), filled from the bottom across 4 dot rows (0-4 levels), e.g.
 #
-#   CPU:⣿⣿|⡇ |⡗⠒|⡗
+#   CPU:⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿
 #
 # GPU: each braille character is 4 dots tall and 2 dots wide. The 4 dot rows
 # are mapped to the 4 AMD GPUs (card0..card3); the horizontal axis is the
@@ -20,7 +19,6 @@
 # Tunables (environment variables):
 #   FOUR_LINES_WIDTH        GPU chart width in characters (default 6 => 12 levels)
 #   FOUR_LINES_CPU          set to 0 to hide the CPU chart (default 1)
-#   FOUR_LINES_CPU_WIDTH    CPU block width in characters (default 2 => 4 levels)
 #   FOUR_LINES_CPU_SAMPLE_MS  CPU sampling window in milliseconds (default 200)
 #   FOUR_LINES_TEMP_MIN     temperature mapped to an empty bar (default 30 °C)
 #   FOUR_LINES_TEMP_MAX     temperature mapped to a full bar   (default 100 °C)
@@ -32,7 +30,6 @@ set -euo pipefail
 
 WIDTH=${FOUR_LINES_WIDTH:-6}
 CPU_ENABLED=${FOUR_LINES_CPU:-1}
-CPU_WIDTH=${FOUR_LINES_CPU_WIDTH:-2}
 CPU_SAMPLE_MS=${FOUR_LINES_CPU_SAMPLE_MS:-200}
 TEMP_MIN=${FOUR_LINES_TEMP_MIN:-30}
 TEMP_MAX=${FOUR_LINES_TEMP_MAX:-100}
@@ -41,9 +38,6 @@ TEMP_SENSOR=${FOUR_LINES_TEMP_SENSOR:-temp1_input}
 # Sanity-check the tunables so bad env values cannot break the arithmetic.
 if ! [[ $WIDTH =~ ^[0-9]+$ ]] || ((WIDTH < 1)); then
   WIDTH=6
-fi
-if ! [[ $CPU_WIDTH =~ ^[0-9]+$ ]] || ((CPU_WIDTH < 1)); then
-  CPU_WIDTH=2
 fi
 if ! [[ $CPU_SAMPLE_MS =~ ^[0-9]+$ ]] || ((CPU_SAMPLE_MS < 20)); then
   CPU_SAMPLE_MS=200
@@ -94,17 +88,36 @@ chart() {
   printf '%s' "$out"
 }
 
-# Build a chart for more than four rows by splitting the levels into groups of
-# four and joining the resulting braille blocks with "|".
-chart_blocks() {
-  local width=$1
-  shift
+# Build a vertical bar chart, two cores per braille character. Each core gets
+# one braille dot column filled from the bottom up; levels are clamped to 0..4.
+chart_vertical() {
   local -a levels=("$@")
-  local out="" i
+  local out="" i j row code level b2 b3 h2 h3 ch
 
-  for ((i = 0; i < ${#levels[@]}; i += 4)); do
-    ((i > 0)) && out+='|'
-    out+=$(chart "$width" "${levels[@]:i:4}")
+  for ((i = 0; i < ${#levels[@]}; i += 2)); do
+    code=0
+    for ((j = 0; j < 2; j++)); do
+      ((i + j < ${#levels[@]})) || break
+      level=${levels[i+j]}
+      ((level < 0)) && level=0
+      ((level > 4)) && level=4
+      for ((row = 0; row < 4; row++)); do
+        # Fill from the bottom dot row upward.
+        if ((row >= 4 - level)); then
+          if ((j == 0)); then
+            code=$((code | LEFT_DOTS[row]))
+          else
+            code=$((code | RIGHT_DOTS[row]))
+          fi
+        fi
+      done
+    done
+    b2=$((0xA0 | (code >> 6)))
+    b3=$((0x80 | (code & 0x3F)))
+    printf -v h2 '%02x' "$b2"
+    printf -v h3 '%02x' "$b3"
+    printf -v ch "\\xE2\\x$h2\\x$h3"
+    out+=$ch
   done
   printf '%s' "$out"
 }
@@ -117,8 +130,8 @@ read_cpu_counters() {
   }' /proc/stat 2>/dev/null
 }
 
-# Compute one 0..(CPU_WIDTH*2) level per SMT thread. /proc/stat contains
-# cumulative counters, so take two snapshots separated by CPU_SAMPLE_MS.
+# Compute one 0..4 level per SMT thread. /proc/stat contains cumulative
+# counters, so take two snapshots separated by CPU_SAMPLE_MS.
 collect_cpu_levels() {
   local -a result=()
   local -A prev=()
@@ -127,7 +140,7 @@ collect_cpu_levels() {
   local name u n s i w irq sirq st
   local pu pn ps pi pw pirq psirq pst
   local busy idle total level
-  local cpu_dots=$((CPU_WIDTH * 2))
+  local cpu_dots=4
   local sleep_s
 
   while read -r name u n s i w irq sirq st; do
@@ -232,7 +245,7 @@ fi
 
 segments=()
 if [ "${#cpu_levels[@]}" -gt 0 ]; then
-  segments+=("CPU:[$(chart_blocks "$CPU_WIDTH" "${cpu_levels[@]}")]")
+  segments+=("CPU:[$(chart_vertical "${cpu_levels[@]}")]")
 fi
 
 gpu_segments=(

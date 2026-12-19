@@ -10,9 +10,8 @@ RAM uses `MemTotal - MemAvailable` and is shown in GiB. MMAP is the
 system-wide `Mapped` value from /proc/meminfo (file-backed mappings), also
 shown in GiB.
 
-CPU: one horizontal line per SMT thread, grouped into blocks of four lines.
-Each block is FOUR_LINES_CPU_WIDTH characters wide (default 2 => 4 levels per
-thread). Blocks are separated with "|".
+CPU: one vertical braille column per SMT thread (2 threads per braille
+character), filled from the bottom across 4 dot rows (0-4 levels).
 
 GPU: each braille character is 4 dots tall and 2 dots wide. The 4 dot rows are
 mapped to the 4 AMD GPUs (card0..card3); the horizontal axis is the metric
@@ -22,7 +21,6 @@ Tunables (environment variables):
   FOUR_LINES_WIDTH          GPU chart width in characters (default 6 => 12 levels)
   FOUR_LINES_CPU            set to 0 to hide the CPU chart (default 1)
   FOUR_LINES_RAM            set to 0 to hide the RAM/MMAP text (default 1)
-  FOUR_LINES_CPU_WIDTH      CPU block width in characters (default 2 => 4 levels)
   FOUR_LINES_CPU_SAMPLE_MS  CPU sampling window in milliseconds (default 200)
   FOUR_LINES_TEMP_MIN       temperature mapped to an empty bar (default 30 C)
   FOUR_LINES_TEMP_MAX       temperature mapped to a full bar   (default 100 C)
@@ -61,7 +59,6 @@ class Config:
     width: int = 6
     cpu_enabled: bool = True
     ram_enabled: bool = True
-    cpu_width: int = 2
     cpu_sample_ms: int = 200
     temp_min: int = 30
     temp_max: int = 100
@@ -79,7 +76,6 @@ class Config:
             width=_unsigned_env("FOUR_LINES_WIDTH", 6, minimum=1),
             cpu_enabled=(os.environ.get("FOUR_LINES_CPU") or "1") != "0",
             ram_enabled=(os.environ.get("FOUR_LINES_RAM") or "1") != "0",
-            cpu_width=_unsigned_env("FOUR_LINES_CPU_WIDTH", 2, minimum=1),
             cpu_sample_ms=_unsigned_env("FOUR_LINES_CPU_SAMPLE_MS", 200, minimum=20),
             temp_min=temp_min,
             temp_max=temp_max,
@@ -150,12 +146,26 @@ def chart(width: int, levels: Sequence[int]) -> str:
     return "".join(chars)
 
 
-def chart_blocks(width: int, levels: Sequence[int]) -> str:
-    """Build a chart for more than four rows, joining blocks with "|"."""
-    return "|".join(
-        chart(width, levels[start : start + 4])
-        for start in range(0, len(levels), 4)
-    )
+def chart_vertical(levels: Sequence[int]) -> str:
+    """Build a vertical bar chart, two cores per braille character.
+
+    Each core gets one braille dot column filled from the bottom up. Levels
+    are clamped to 0..4 dots.
+    """
+    chars: list[str] = []
+    for index in range(0, len(levels), 2):
+        code = 0
+        for offset in range(2):
+            if index + offset >= len(levels):
+                break
+            level = max(0, min(4, levels[index + offset]))
+            dots = LEFT_DOTS if offset == 0 else RIGHT_DOTS
+            for row in range(4):
+                # Fill from the bottom dot row upward.
+                if row >= 4 - level:
+                    code |= dots[row]
+        chars.append(chr(0x2800 + code))
+    return "".join(chars)
 
 
 def read_cpu_counters(path: str = "/proc/stat") -> dict[str, tuple[int, ...]]:
@@ -191,8 +201,8 @@ def _cpu_sort_key(name: str) -> tuple[str, int]:
     return match.group(1), int(match.group(2))
 
 
-def collect_cpu_levels(cpu_width: int, sample_ms: int) -> list[int]:
-    """Compute one 0..(cpu_width*2) level per SMT thread.
+def collect_cpu_levels(sample_ms: int) -> list[int]:
+    """Compute one 0..4 level per SMT thread.
 
     /proc/stat contains cumulative counters, so take two snapshots separated by
     sample_ms.
@@ -204,7 +214,7 @@ def collect_cpu_levels(cpu_width: int, sample_ms: int) -> list[int]:
     time.sleep(sample_ms / 1000.0)
     current = read_cpu_counters()
 
-    cpu_dots = cpu_width * 2
+    cpu_dots = 4
     levels: list[int] = []
     for name in sorted(current, key=_cpu_sort_key):
         if name not in previous:
@@ -379,7 +389,7 @@ def render(
     segments: list[str] = []
 
     if cpu_levels:
-        segments.append(f"CPU:[{chart_blocks(config.cpu_width, cpu_levels)}]")
+        segments.append(f"CPU:[{chart_vertical(cpu_levels)}]")
 
     if config.ram_enabled and memory is not None:
         used = _format_gib(memory.used_kib, decimals=1)
@@ -410,7 +420,7 @@ def main() -> int:
             print(line, file=sys.stderr)
 
     if config.cpu_enabled:
-        cpu_levels = collect_cpu_levels(config.cpu_width, config.cpu_sample_ms)
+        cpu_levels = collect_cpu_levels(config.cpu_sample_ms)
     else:
         cpu_levels = []
 

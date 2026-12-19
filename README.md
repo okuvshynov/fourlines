@@ -5,17 +5,17 @@ Compact CPU/GPU status for the 4-GPU Mac Pro, designed for `tmux status-right`.
 `fourlines.sh` prints one line with two bracketed groups:
 
 ```
-CPU:[<blocks>] GPU:[LOAD:<chart>|MEM:<chart>|TEMP:<chart>]
+CPU:[<bars>] GPU:[LOAD:<chart>|MEM:<chart>|TEMP:<chart>]
 ```
 
 ## CPU
 
-One narrow horizontal line per SMT thread (32 on this machine), grouped into
-blocks of four lines. Each block is 2 characters wide by default, giving 4
-levels per thread; blocks are separated with `|`:
+One vertical braille column per SMT thread (32 on this machine), two threads
+per braille character. Each column is filled from the bottom up across the 4
+dot rows (0–4 levels), giving 16 characters for 32 threads:
 
 ```
-CPU:[⣿⣿|⡇ |⡗⠒|⡗]
+CPU:[⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿]
 ```
 
 The 16-core / 32-thread Xeon is sampled twice from `/proc/stat` over a short
@@ -87,7 +87,6 @@ No third-party packages are required.
 | `FOUR_LINES_WIDTH` | `6` | GPU chart width in characters (2 dots per character) |
 | `FOUR_LINES_CPU` | `1` | Set to `0` to hide the CPU chart |
 | `FOUR_LINES_RAM` | `1` | Python only: set to `0` to hide the RAM/MMAP text |
-| `FOUR_LINES_CPU_WIDTH` | `2` | CPU block width in characters (2 dots per character) |
 | `FOUR_LINES_CPU_SAMPLE_MS` | `200` | CPU sampling window in milliseconds |
 | `FOUR_LINES_TEMP_MIN` | `30` | Temperature mapped to an empty bar |
 | `FOUR_LINES_TEMP_MAX` | `100` | Temperature mapped to a full bar |
