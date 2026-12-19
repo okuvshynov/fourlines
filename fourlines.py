@@ -3,11 +3,13 @@
 
 Stdlib-only Python implementation with a text-only system memory segment:
 
-    CPU:[<bars>] RAM:<used>/<total> MMAP:<mapped> GPU:[...]
+    CPU:[<bars>] RAM:<used>/<total> ANON:<anon> MMAP:<mapped> HUGETLB:<used>/<total> THP:<thp> GPU:[...]
 
-RAM uses `MemTotal - MemAvailable` and is shown in GiB. MMAP is the
-system-wide `Mapped` value from /proc/meminfo (file-backed mappings), also
-shown in GiB.
+RAM uses `MemTotal - MemAvailable` and is shown in GiB. ANON is `AnonPages`.
+MMAP is the system-wide `Mapped` value from /proc/meminfo (file-backed
+mappings). HUGETLB is used/total preallocated hugetlbfs memory. THP is the
+sum of `AnonHugePages`, `ShmemHugePages`, and `FileHugePages`. All memory
+values are shown in GiB.
 
 CPU: one vertical braille column per SMT thread (2 threads per braille
 character), filled from the bottom across 4 dot rows (0-4 levels).
@@ -18,7 +20,7 @@ All values come from sysfs, so no root is needed.
 
 Tunables (environment variables):
   FOUR_LINES_CPU            set to 0 to hide the CPU chart (default 1)
-  FOUR_LINES_RAM            set to 0 to hide the RAM/MMAP text (default 1)
+  FOUR_LINES_RAM            set to 0 to hide all memory text (default 1)
   FOUR_LINES_CPU_SAMPLE_MS  CPU sampling window in milliseconds (default 200)
   FOUR_LINES_TEMP_MIN       temperature mapped to an empty bar (default 30 C)
   FOUR_LINES_TEMP_MAX       temperature mapped to a full bar   (default 100 C)
@@ -92,11 +94,25 @@ class GpuSnapshot:
 class MemorySnapshot:
     total_kib: int
     available_kib: int
+    anon_kib: int
     mapped_kib: int | None
+    hugetlb_total_kib: int
+    hugetlb_free_kib: int
+    thp_anon_kib: int
+    thp_shmem_kib: int
+    thp_file_kib: int
 
     @property
     def used_kib(self) -> int:
         return max(0, self.total_kib - self.available_kib)
+
+    @property
+    def hugetlb_used_kib(self) -> int:
+        return max(0, self.hugetlb_total_kib - self.hugetlb_free_kib)
+
+    @property
+    def thp_kib(self) -> int:
+        return self.thp_anon_kib + self.thp_shmem_kib + self.thp_file_kib
 
 
 def _unsigned_env(name: str, default: int, minimum: int) -> int:
@@ -331,7 +347,7 @@ def read_meminfo(path: str = "/proc/meminfo") -> dict[str, int]:
 
 
 def collect_memory(path: str = "/proc/meminfo") -> MemorySnapshot | None:
-    """Collect system RAM and mapped usage from /proc/meminfo."""
+    """Collect system memory, anonymous, mapped, and huge-page usage."""
     info = read_meminfo(path)
     total = info.get("MemTotal", 0)
     if total <= 0:
@@ -349,10 +365,35 @@ def collect_memory(path: str = "/proc/meminfo") -> MemorySnapshot | None:
         )
     available = max(0, min(total, available))
 
+    anon = max(0, min(total, info.get("AnonPages", 0)))
+
     mapped = info.get("Mapped")
     if mapped is not None:
         mapped = max(0, min(total, mapped))
-    return MemorySnapshot(total, available, mapped)
+
+    hugepage_size = info.get("Hugepagesize", 0)
+    hugetlb_total = info.get("Hugetlb")
+    if hugetlb_total is None:
+        hugetlb_total = info.get("HugePages_Total", 0) * hugepage_size
+    hugetlb_total = max(0, min(total, hugetlb_total))
+    hugetlb_free = info.get("HugePages_Free", 0) * hugepage_size
+    hugetlb_free = max(0, min(hugetlb_total, hugetlb_free))
+
+    thp_anon = max(0, min(total, info.get("AnonHugePages", 0)))
+    thp_shmem = max(0, min(total, info.get("ShmemHugePages", 0)))
+    thp_file = max(0, min(total, info.get("FileHugePages", 0)))
+
+    return MemorySnapshot(
+        total,
+        available,
+        anon,
+        mapped,
+        hugetlb_total,
+        hugetlb_free,
+        thp_anon,
+        thp_shmem,
+        thp_file,
+    )
 
 
 def render(
@@ -371,9 +412,19 @@ def render(
         total = _format_gib(memory.total_kib)
         segments.append(f"RAM:{used}/{total}")
 
+        anon = _format_gib(memory.anon_kib, decimals=1)
+        segments.append(f"ANON:{anon}")
+
         if memory.mapped_kib is not None:
             mapped = _format_gib(memory.mapped_kib, decimals=1)
             segments.append(f"MMAP:{mapped}")
+
+        hugetlb_used = _format_gib(memory.hugetlb_used_kib, decimals=1)
+        hugetlb_total = _format_gib(memory.hugetlb_total_kib)
+        segments.append(f"HUGETLB:{hugetlb_used}/{hugetlb_total}")
+
+        thp = _format_gib(memory.thp_kib, decimals=1)
+        segments.append(f"THP:{thp}")
 
     gpu_segments = (
         f"LOAD:{chart_vertical(gpu.load_levels)}",
