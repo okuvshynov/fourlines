@@ -11,13 +11,12 @@
 #
 #   CPU:⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿
 #
-# GPU: each braille character is 4 dots tall and 2 dots wide. The 4 dot rows
-# are mapped to the 4 AMD GPUs (card0..card3); the horizontal axis is the
-# metric value from 0 to 100%. No root is needed: all values come from sysfs,
-# the same files gpustat_v2.sh / rocm-smi read.
+# GPU: one vertical braille column per AMD GPU (card0..card3), 2 GPUs per
+# braille character, filled from the bottom across 4 dot rows (0-4 levels).
+# No root is needed: all values come from sysfs, the same files gpustat_v2.sh /
+# rocm-smi read.
 #
 # Tunables (environment variables):
-#   FOUR_LINES_WIDTH        GPU chart width in characters (default 6 => 12 levels)
 #   FOUR_LINES_CPU          set to 0 to hide the CPU chart (default 1)
 #   FOUR_LINES_CPU_SAMPLE_MS  CPU sampling window in milliseconds (default 200)
 #   FOUR_LINES_TEMP_MIN     temperature mapped to an empty bar (default 30 °C)
@@ -28,7 +27,6 @@
 
 set -euo pipefail
 
-WIDTH=${FOUR_LINES_WIDTH:-6}
 CPU_ENABLED=${FOUR_LINES_CPU:-1}
 CPU_SAMPLE_MS=${FOUR_LINES_CPU_SAMPLE_MS:-200}
 TEMP_MIN=${FOUR_LINES_TEMP_MIN:-30}
@@ -36,9 +34,6 @@ TEMP_MAX=${FOUR_LINES_TEMP_MAX:-100}
 TEMP_SENSOR=${FOUR_LINES_TEMP_SENSOR:-temp1_input}
 
 # Sanity-check the tunables so bad env values cannot break the arithmetic.
-if ! [[ $WIDTH =~ ^[0-9]+$ ]] || ((WIDTH < 1)); then
-  WIDTH=6
-fi
 if ! [[ $CPU_SAMPLE_MS =~ ^[0-9]+$ ]] || ((CPU_SAMPLE_MS < 20)); then
   CPU_SAMPLE_MS=200
 fi
@@ -47,7 +42,7 @@ if ! [[ $TEMP_MIN =~ ^-?[0-9]+$ ]] || ! [[ $TEMP_MAX =~ ^-?[0-9]+$ ]] || ((TEMP_
   TEMP_MAX=100
 fi
 
-DOTS=$((WIDTH * 2))
+DOTS=4
 
 # Braille dot masks for the 4 rows, left and right column of a character.
 # Row 0: dot 1 / dot 4, row 1: dot 2 / dot 5,
@@ -55,41 +50,9 @@ DOTS=$((WIDTH * 2))
 LEFT_DOTS=(1 2 4 64)
 RIGHT_DOTS=(8 16 32 128)
 
-# Build a horizontal bar chart. Arguments: width, then one 0..(width*2) level
-# per dot row. Missing levels are treated as 0.
-chart() {
-  local width=$1
-  shift
-  local -a levels=("$@")
-  local out="" p j code level b2 b3 h2 h3
-
-  for ((p = 0; p < width; p++)); do
-    code=0
-    for ((j = 0; j < 4; j++)); do
-      level=${levels[j]:-0}
-      # Global dot column for this character's left/right half.
-      if ((p * 2 < level)); then
-        code=$((code | LEFT_DOTS[j]))
-      fi
-      if ((p * 2 + 1 < level)); then
-        code=$((code | RIGHT_DOTS[j]))
-      fi
-    done
-    # Braille occupies U+2800..U+28FF. Emit the three UTF-8 bytes directly so
-    # the output does not depend on the locale (bash printf \U is disabled
-    # under LC_ALL=C).
-    b2=$((0xA0 | (code >> 6)))
-    b3=$((0x80 | (code & 0x3F)))
-    printf -v h2 '%02x' "$b2"
-    printf -v h3 '%02x' "$b3"
-    printf -v ch "\\xE2\\x$h2\\x$h3"
-    out+=$ch
-  done
-  printf '%s' "$out"
-}
-
-# Build a vertical bar chart, two cores per braille character. Each core gets
+# Build a vertical bar chart, two items per braille character. Each item gets
 # one braille dot column filled from the bottom up; levels are clamped to 0..4.
+# Emit UTF-8 braille bytes directly so output does not depend on the locale.
 chart_vertical() {
   local -a levels=("$@")
   local out="" i j row code level b2 b3 h2 h3 ch
@@ -249,9 +212,9 @@ if [ "${#cpu_levels[@]}" -gt 0 ]; then
 fi
 
 gpu_segments=(
-  "LOAD:$(chart "$WIDTH" "${load_levels[@]}")"
-  "MEM:$(chart "$WIDTH" "${mem_levels[@]}")"
-  "TEMP:$(chart "$WIDTH" "${temp_levels[@]}")"
+  "LOAD:$(chart_vertical "${load_levels[@]}")"
+  "MEM:$(chart_vertical "${mem_levels[@]}")"
+  "TEMP:$(chart_vertical "${temp_levels[@]}")"
 )
 segments+=("GPU:[$(IFS='|'; printf '%s' "${gpu_segments[*]}")]")
 

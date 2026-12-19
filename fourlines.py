@@ -13,12 +13,11 @@ shown in GiB.
 CPU: one vertical braille column per SMT thread (2 threads per braille
 character), filled from the bottom across 4 dot rows (0-4 levels).
 
-GPU: each braille character is 4 dots tall and 2 dots wide. The 4 dot rows are
-mapped to the 4 AMD GPUs (card0..card3); the horizontal axis is the metric
-value from 0 to 100%. All values come from sysfs, so no root is needed.
+GPU: one vertical braille column per AMD GPU (card0..card3), 2 GPUs per
+braille character, filled from the bottom across 4 dot rows (0-4 levels).
+All values come from sysfs, so no root is needed.
 
 Tunables (environment variables):
-  FOUR_LINES_WIDTH          GPU chart width in characters (default 6 => 12 levels)
   FOUR_LINES_CPU            set to 0 to hide the CPU chart (default 1)
   FOUR_LINES_RAM            set to 0 to hide the RAM/MMAP text (default 1)
   FOUR_LINES_CPU_SAMPLE_MS  CPU sampling window in milliseconds (default 200)
@@ -56,7 +55,6 @@ _CPU_NAME_RE = re.compile(r"(.*?)([0-9]+)$")
 
 @dataclass(frozen=True)
 class Config:
-    width: int = 6
     cpu_enabled: bool = True
     ram_enabled: bool = True
     cpu_sample_ms: int = 200
@@ -73,7 +71,6 @@ class Config:
             temp_min, temp_max = 30, 100
 
         return cls(
-            width=_unsigned_env("FOUR_LINES_WIDTH", 6, minimum=1),
             cpu_enabled=(os.environ.get("FOUR_LINES_CPU") or "1") != "0",
             ram_enabled=(os.environ.get("FOUR_LINES_RAM") or "1") != "0",
             cpu_sample_ms=_unsigned_env("FOUR_LINES_CPU_SAMPLE_MS", 200, minimum=20),
@@ -125,31 +122,10 @@ def _trunc_div(numerator: int, denominator: int) -> int:
     return -((-numerator) // denominator)
 
 
-def chart(width: int, levels: Sequence[int]) -> str:
-    """Build a horizontal bar chart.
-
-    Arguments are the width in characters, then one 0..(width*2) level per dot
-    row. Missing levels are treated as 0.
-    """
-    chars: list[str] = []
-    for column in range(width):
-        code = 0
-        for row in range(4):
-            level = levels[row] if row < len(levels) else 0
-            # Global dot column for this character's left/right half.
-            if column * 2 < level:
-                code |= LEFT_DOTS[row]
-            if column * 2 + 1 < level:
-                code |= RIGHT_DOTS[row]
-        # Braille occupies U+2800..U+28FF.
-        chars.append(chr(0x2800 + code))
-    return "".join(chars)
-
-
 def chart_vertical(levels: Sequence[int]) -> str:
-    """Build a vertical bar chart, two cores per braille character.
+    """Build a vertical bar chart, two items per braille character.
 
-    Each core gets one braille dot column filled from the bottom up. Levels
+    Each item gets one braille dot column filled from the bottom up. Levels
     are clamped to 0..4 dots.
     """
     chars: list[str] = []
@@ -268,7 +244,7 @@ def collect_gpu_levels(config: Config) -> GpuSnapshot:
     mem_levels: list[int] = []
     temp_levels: list[int] = []
     debug_lines: list[str] = []
-    dots = config.width * 2
+    dots = 4
 
     for device in sorted(glob.glob("/sys/class/drm/card[0-9]*/device")):
         if not os.path.isfile(os.path.join(device, "gpu_busy_percent")):
@@ -401,9 +377,9 @@ def render(
             segments.append(f"MMAP:{mapped}")
 
     gpu_segments = (
-        f"LOAD:{chart(config.width, gpu.load_levels)}",
-        f"MEM:{chart(config.width, gpu.mem_levels)}",
-        f"TEMP:{chart(config.width, gpu.temp_levels)}",
+        f"LOAD:{chart_vertical(gpu.load_levels)}",
+        f"MEM:{chart_vertical(gpu.mem_levels)}",
+        f"TEMP:{chart_vertical(gpu.temp_levels)}",
     )
     segments.append("GPU:[" + "|".join(gpu_segments) + "]")
 

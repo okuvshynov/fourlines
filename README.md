@@ -23,12 +23,12 @@ window (200 ms by default), so no state file is needed.
 
 ## GPU
 
-Each braille character is 4 dots tall and 2 dots wide. The 4 dot rows map
-naturally to the 4 AMD GPUs (`card0`..`card3`), and the horizontal axis is the
-metric value from 0 to 100% — so each chart is four horizontal bars.
+One vertical braille column per AMD GPU (`card0`..`card3`), two GPUs per
+braille character. Each column is filled from the bottom up across the 4 dot
+rows (0–4 levels), giving 2 characters per chart for 4 GPUs.
 
 ```
-CPU:[⠛⠛|⠒⠒|⠀⠀|⠀⠀|⠀⠀|⠛⠛|⠀⠀|⣀⣀] GPU:[LOAD:⣶⣶⣶⣶⣶⡤|MEM:⣿⣿⣿⣿⣿⣿|TEMP:⣿⠋⠀⠀⠀⠀]
+CPU:[⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿] GPU:[LOAD:⣿⡇|MEM:⣿⣿|TEMP:⣿⡀]
 ```
 
 Metrics (all read from sysfs, no root needed):
@@ -84,7 +84,6 @@ No third-party packages are required.
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
-| `FOUR_LINES_WIDTH` | `6` | GPU chart width in characters (2 dots per character) |
 | `FOUR_LINES_CPU` | `1` | Set to `0` to hide the CPU chart |
 | `FOUR_LINES_RAM` | `1` | Python only: set to `0` to hide the RAM/MMAP text |
 | `FOUR_LINES_CPU_SAMPLE_MS` | `200` | CPU sampling window in milliseconds |
