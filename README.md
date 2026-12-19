@@ -41,7 +41,8 @@ Metrics (all read from sysfs, no root needed):
 
 ## Memory
 
-All memory values are shown in GiB:
+All memory values are shown in GiB. Used/total pairs (`RAM` and `HUGETLB`)
+are rounded to whole GiB; single-value metrics use one decimal place.
 
 - `RAM` is `MemTotal - MemAvailable`.
 - `ANON` is `AnonPages` (anonymous heap/stack/malloc memory).

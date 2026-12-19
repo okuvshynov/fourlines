@@ -408,7 +408,7 @@ def render(
         segments.append(f"CPU:[{chart_vertical(cpu_levels)}]")
 
     if config.ram_enabled and memory is not None:
-        used = _format_gib(memory.used_kib, decimals=1)
+        used = _format_gib(memory.used_kib)
         total = _format_gib(memory.total_kib)
         segments.append(f"RAM:{used}/{total}")
 
@@ -419,7 +419,7 @@ def render(
             mapped = _format_gib(memory.mapped_kib, decimals=1)
             segments.append(f"MMAP:{mapped}")
 
-        hugetlb_used = _format_gib(memory.hugetlb_used_kib, decimals=1)
+        hugetlb_used = _format_gib(memory.hugetlb_used_kib)
         hugetlb_total = _format_gib(memory.hugetlb_total_kib)
         segments.append(f"HUGETLB:{hugetlb_used}/{hugetlb_total}")
 
