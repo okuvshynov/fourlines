@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """fourlines.py — compact CPU/GPU status for tmux status-right.
 
-Python port of fourlines.sh with an additional text-only system memory
-segment:
+Stdlib-only Python implementation with a text-only system memory segment:
 
-    CPU:[<blocks>] RAM:<used>/<total> MMAP:<mapped> GPU:[...]
+    CPU:[<bars>] RAM:<used>/<total> MMAP:<mapped> GPU:[...]
 
 RAM uses `MemTotal - MemAvailable` and is shown in GiB. MMAP is the
 system-wide `Mapped` value from /proc/meminfo (file-backed mappings), also
@@ -28,7 +27,7 @@ Tunables (environment variables):
   FOUR_LINES_DEBUG          set to 1 to dump raw GPU values to stderr
 
 The script is intentionally stdlib-only; it reads /proc and sysfs directly
-instead of shelling out to awk, cat, cut, basename, or sort.
+instead of spawning helper processes.
 """
 
 from __future__ import annotations
@@ -116,7 +115,7 @@ def _signed_env(name: str, default: int) -> int:
 
 
 def _trunc_div(numerator: int, denominator: int) -> int:
-    """Integer division truncated toward zero, like bash arithmetic."""
+    """Integer division truncated toward zero."""
     if numerator >= 0:
         return numerator // denominator
     return -((-numerator) // denominator)

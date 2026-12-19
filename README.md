@@ -2,10 +2,10 @@
 
 Compact CPU/GPU status for the 4-GPU Mac Pro, designed for `tmux status-right`.
 
-`fourlines.sh` prints one line with two bracketed groups:
+`fourlines.py` prints one line with bracketed groups and text memory metrics:
 
 ```
-CPU:[<bars>] GPU:[LOAD:<chart>|MEM:<chart>|TEMP:<chart>]
+CPU:[<bars>] RAM:<used>/<total> MMAP:<mapped> GPU:[LOAD:<chart>|MEM:<chart>|TEMP:<chart>]
 ```
 
 ## CPU
@@ -39,53 +39,34 @@ Metrics (all read from sysfs, no root needed):
 | MEM   | `mem_info_vram_used / mem_info_vram_total` |
 | TEMP  | `hwmon/temp1_input` (edge sensor by default) |
 
+## Memory
+
+`RAM` is `MemTotal - MemAvailable`, shown in GiB. `MMAP` is the system-wide
+`Mapped` value from `/proc/meminfo` (file-backed mappings), also shown in GiB.
+It is not a sum of per-process RSS. Set `FOUR_LINES_RAM=0` to hide both.
+
 ## Usage
-
-```sh
-./fourlines.sh
-```
-
-Add it to `~/.tmux.conf`:
-
-```tmux
-set -g status-right '#(/path/to/fourlines/fourlines.sh)'
-# or with something else on the right:
-set -g status-right '#(/path/to/fourlines/fourlines.sh) %H:%M'
-```
-
-## Python version
-
-`fourlines.py` is a stdlib-only Python 3.10+ port of `fourlines.sh` with the
-same CPU/GPU output and tunables. It reads `/proc` and sysfs directly and
-avoids spawning helper processes. It also adds a text-only system memory
-segment:
-
-```
-CPU:[...] RAM:11.1G/755G MMAP:271.1G GPU:[...]
-```
-
-RAM is `MemTotal - MemAvailable`, shown in GiB. `MMAP` is the system-wide
-`Mapped` value from `/proc/meminfo` (file-backed mappings), also shown in
-GiB. It is not a sum of per-process RSS. Set `FOUR_LINES_RAM=0` to hide both.
 
 ```sh
 ./fourlines.py
 ```
 
-Use it in tmux the same way:
+Add it to `~/.tmux.conf`:
 
 ```tmux
 set -g status-right '#(/path/to/fourlines/fourlines.py)'
+# or with something else on the right:
+set -g status-right '#(/path/to/fourlines/fourlines.py) %H:%M'
 ```
 
-No third-party packages are required.
+No third-party packages are required; Python 3.10+ is needed.
 
 ## Tunables
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `FOUR_LINES_CPU` | `1` | Set to `0` to hide the CPU chart |
-| `FOUR_LINES_RAM` | `1` | Python only: set to `0` to hide the RAM/MMAP text |
+| `FOUR_LINES_RAM` | `1` | Set to `0` to hide the RAM/MMAP text |
 | `FOUR_LINES_CPU_SAMPLE_MS` | `200` | CPU sampling window in milliseconds |
 | `FOUR_LINES_TEMP_MIN` | `30` | Temperature mapped to an empty bar |
 | `FOUR_LINES_TEMP_MAX` | `100` | Temperature mapped to a full bar |
