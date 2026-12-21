@@ -3,7 +3,7 @@
 // fourlines_mac.swift — compact CPU/GPU/memory status for Apple Silicon, tmux status-right.
 //
 // Output format:
-//   CPU:[<P bars>|<E bars>] MEM:<used>/<total> ANON:<anon> WIRED:<wired> COMP:<comp> DISK:<used>/<total> R:<bar> W:<bar> GPU:<bar>
+//   CPU:[<P bars>|<E bars>] MEM:<used>/<total> ANON:<anon> WIRED:<wired> COMP:<comp> DISK:<used>/<total> R:<bar> W:<bar> ETH:↓<bar>↑<bar> WIFI:↓<bar>↑<bar> GPU:<bar>
 //
 // CPU: one vertical braille column per core (2 cores per braille character),
 //      filled from the bottom across 4 dot rows (0-4 levels).
@@ -18,11 +18,16 @@
 // DISK: used/total capacity of the data volume (auto-scales GB/TB).
 // R/W:  disk read/write throughput as single braille characters on a log
 //       scale: 0=idle, 1=any activity, 2=>1MB/s, 3=>100MB/s, 4=>1GB/s.
+// ETH/WIFI: network rx(↓)/tx(↑) throughput per interface, same log scale
+//       as disk I/O. Interfaces are configurable via FOUR_LINES_NET_INTERFACES.
 //
 // Tunables (environment variables):
 //   FOUR_LINES_CPU            set to 0 to hide the CPU chart (default 1)
 //   FOUR_LINES_MEM            set to 0 to hide all memory text (default 1)
 //   FOUR_LINES_DISK           set to 0 to hide disk capacity and I/O (default 1)
+//   FOUR_LINES_NET            set to 0 to hide network throughput (default 1)
+//   FOUR_LINES_NET_INTERFACES comma-separated interface:label pairs
+//                             (default "en0:ETH,en1:WIFI")
 //   FOUR_LINES_CPU_SAMPLE_MS  CPU sampling window in milliseconds (default 200)
 //   FOUR_LINES_DEBUG          set to 1 to dump raw values to stderr
 
@@ -395,6 +400,86 @@ func ioLevel(_ bytesPerSec: Double) -> Int {
     return 4
 }
 
+// MARK: - Network monitoring
+
+struct NetInterface {
+    let device: String  // e.g. "en0"
+    let label: String   // e.g. "ETH"
+}
+
+class NetworkMonitor {
+    /// Read cumulative rx/tx byte counters for an interface via netstat.
+    /// Returns (rxBytes, txBytes) or nil if the interface is not found.
+    func readCounters(_ device: String) -> (rx: UInt64, tx: UInt64)? {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/sbin/netstat")
+        task.arguments = ["-b", "-I", device]
+
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = FileHandle.nullDevice
+
+        do {
+            try task.run()
+        } catch {
+            return nil
+        }
+
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+
+        guard let output = String(data: data, encoding: .utf8) else { return nil }
+
+        // Find the <Link#> line which carries the raw interface counters.
+        // Fields: name mtu network address ipkts ierrs ibytes opkts oerrs obytes coll
+        for line in output.split(separator: "\n") {
+            if line.contains("<Link#") {
+                let fields = line.split(separator: " ", omittingEmptySubsequences: true)
+                if fields.count >= 10,
+                   let rx = UInt64(fields[6]),
+                   let tx = UInt64(fields[9])
+                {
+                    return (rx, tx)
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Sample rx/tx counters for all configured interfaces and return
+    /// log-scale levels. Returns array of (label, rxLevel, txLevel).
+    func sampleLevels(_ interfaces: [NetInterface], sampleMs: Int) -> [(String, Int, Int)] {
+        // Take first sample for all interfaces.
+        var first: [String: (UInt64, UInt64)] = [:]
+        for iface in interfaces {
+            if let counters = readCounters(iface.device) {
+                first[iface.device] = counters
+            }
+        }
+
+        usleep(useconds_t(sampleMs * 1000))
+
+        // Take second sample and compute deltas.
+        var results: [(String, Int, Int)] = []
+        let intervalSec = Double(sampleMs) / 1000.0
+
+        for iface in interfaces {
+            guard let start = first[iface.device],
+                  let end = readCounters(iface.device)
+            else { continue }
+
+            let rxDelta = end.0 >= start.0 ? end.0 - start.0 : 0
+            let txDelta = end.1 >= start.1 ? end.1 - start.1 : 0
+            let rxBps = Double(rxDelta) / intervalSec
+            let txBps = Double(txDelta) / intervalSec
+
+            results.append((iface.label, ioLevel(rxBps), ioLevel(txBps)))
+        }
+
+        return results
+    }
+}
+
 // MARK: - Formatting
 
 let BYTES_PER_GB = 1024.0 * 1024.0 * 1024.0
@@ -428,6 +513,8 @@ struct Config {
     let cpuEnabled: Bool
     let memEnabled: Bool
     let diskEnabled: Bool
+    let netEnabled: Bool
+    let netInterfaces: [NetInterface]
     let cpuSampleMs: Int
     let debug: Bool
 
@@ -439,10 +526,26 @@ struct Config {
         {
             sampleMs = val
         }
+
+        // Parse network interfaces: "en0:ETH,en1:WIFI" → [(en0,ETH), (en1,WIFI)]
+        var netInterfaces: [NetInterface] = []
+        let rawIfaces = env["FOUR_LINES_NET_INTERFACES"] ?? "en0:ETH,en1:WIFI"
+        for pair in rawIfaces.split(separator: ",") {
+            let parts = pair.split(separator: ":", maxSplits: 1)
+            if parts.count == 2 {
+                netInterfaces.append(NetInterface(
+                    device: String(parts[0]),
+                    label: String(parts[1])
+                ))
+            }
+        }
+
         return Config(
             cpuEnabled: (env["FOUR_LINES_CPU"] ?? "1") != "0",
             memEnabled: (env["FOUR_LINES_MEM"] ?? "1") != "0",
             diskEnabled: (env["FOUR_LINES_DISK"] ?? "1") != "0",
+            netEnabled: (env["FOUR_LINES_NET"] ?? "1") != "0",
+            netInterfaces: netInterfaces,
             cpuSampleMs: sampleMs,
             debug: (env["FOUR_LINES_DEBUG"] ?? "0") == "1"
         )
@@ -526,6 +629,19 @@ if config.diskEnabled {
         segments.append("W:\(chartSingleColumn(io.write))")
         if config.debug {
             let debugStr = "disk io: readLevel=\(io.read) writeLevel=\(io.write)\n"
+            FileHandle.standardError.write(Data(debugStr.utf8))
+        }
+    }
+}
+
+// Network — per-interface rx/tx throughput bars.
+if config.netEnabled && !config.netInterfaces.isEmpty {
+    let monitor = NetworkMonitor()
+    let results = monitor.sampleLevels(config.netInterfaces, sampleMs: config.cpuSampleMs)
+    for (label, rxLevel, txLevel) in results {
+        segments.append("\(label):↓\(chartSingleColumn(rxLevel))↑\(chartSingleColumn(txLevel))")
+        if config.debug {
+            let debugStr = "net \(label): rxLevel=\(rxLevel) txLevel=\(txLevel)\n"
             FileHandle.standardError.write(Data(debugStr.utf8))
         }
     }
