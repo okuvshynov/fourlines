@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""fourlines.py — compact CPU/GPU status for tmux status-right.
+"""fourlines.py — compact CPU/GPU/disk status for tmux status-right.
 
-Stdlib-only Python implementation with a text-only system memory segment:
+Stdlib-only Python implementation with text memory and disk segments:
 
-    CPU:[<bars>] RAM:<used>/<total> ANON:<anon> MMAP:<mapped> HUGETLB:<used>/<total> THP:<thp> GPU:[...]
+    CPU:[<bars>] RAM:<used>/<total> ANON:<anon> MMAP:<mapped> HUGETLB:<used>/<total> THP:<thp> DISK:<used>/<total> <dev>:R<bar>W<bar> ... GPU:[...]
 
 RAM uses `MemTotal - MemAvailable` and is shown in GiB. ANON is `AnonPages`.
 MMAP is the system-wide `Mapped` value from /proc/meminfo (file-backed
 mappings). HUGETLB is used/total preallocated hugetlbfs memory. THP is the
 sum of `AnonHugePages`, `ShmemHugePages`, and `FileHugePages`. All memory
 values are shown in GiB.
+
+DISK shows used/total capacity of the root filesystem (or FOUR_LINES_DISK_PATH).
+Per-device I/O throughput is shown as R<bar>W<bar> for each block device,
+using a log scale: 0=idle, 1=<1MB/s, 2=1-100MB/s, 3=100MB/s-1GB/s, 4=>1GB/s.
 
 CPU: one vertical braille column per SMT thread (2 threads per braille
 character), filled from the bottom across 4 dot rows (0-4 levels).
@@ -21,6 +25,9 @@ All values come from sysfs, so no root is needed.
 Tunables (environment variables):
   FOUR_LINES_CPU            set to 0 to hide the CPU chart (default 1)
   FOUR_LINES_RAM            set to 0 to hide all memory text (default 1)
+  FOUR_LINES_DISK           set to 0 to hide disk capacity and I/O (default 1)
+  FOUR_LINES_DISK_DEVICES   comma-separated block devices to show (default: all)
+  FOUR_LINES_DISK_PATH      path for capacity statvfs (default: /)
   FOUR_LINES_CPU_SAMPLE_MS  CPU sampling window in milliseconds (default 200)
   FOUR_LINES_TEMP_MIN       temperature mapped to an empty bar (default 30 C)
   FOUR_LINES_TEMP_MAX       temperature mapped to a full bar   (default 100 C)
@@ -58,6 +65,9 @@ _CPU_NAME_RE = re.compile(r"(.*?)([0-9]+)$")
 class Config:
     cpu_enabled: bool = True
     ram_enabled: bool = True
+    disk_enabled: bool = True
+    disk_devices: tuple[str, ...] | None = None
+    disk_path: str = "/"
     cpu_sample_ms: int = 200
     temp_min: int = 30
     temp_max: int = 100
@@ -71,9 +81,19 @@ class Config:
         if temp_max <= temp_min:
             temp_min, temp_max = 30, 100
 
+        disk_devices_raw = os.environ.get("FOUR_LINES_DISK_DEVICES")
+        disk_devices: tuple[str, ...] | None = None
+        if disk_devices_raw:
+            disk_devices = tuple(
+                d.strip() for d in disk_devices_raw.split(",") if d.strip()
+            )
+
         return cls(
             cpu_enabled=(os.environ.get("FOUR_LINES_CPU") or "1") != "0",
             ram_enabled=(os.environ.get("FOUR_LINES_RAM") or "1") != "0",
+            disk_enabled=(os.environ.get("FOUR_LINES_DISK") or "1") != "0",
+            disk_devices=disk_devices,
+            disk_path=os.environ.get("FOUR_LINES_DISK_PATH") or "/",
             cpu_sample_ms=_unsigned_env("FOUR_LINES_CPU_SAMPLE_MS", 200, minimum=20),
             temp_min=temp_min,
             temp_max=temp_max,
@@ -113,6 +133,23 @@ class MemorySnapshot:
     @property
     def thp_kib(self) -> int:
         return self.thp_anon_kib + self.thp_shmem_kib + self.thp_file_kib
+
+
+@dataclass(frozen=True)
+class DiskIoSnapshot:
+    device: str
+    read_level: int
+    write_level: int
+    read_bps: float
+    write_bps: float
+
+
+@dataclass(frozen=True)
+class DiskSnapshot:
+    capacity_used_bytes: int | None
+    capacity_total_bytes: int | None
+    io: tuple[DiskIoSnapshot, ...]
+    debug_lines: tuple[str, ...]
 
 
 def _unsigned_env(name: str, default: int, minimum: int) -> int:
@@ -157,6 +194,40 @@ def chart_vertical(levels: Sequence[int]) -> str:
                     code |= dots[row]
         chars.append(chr(0x2800 + code))
     return "".join(chars)
+
+
+def chart_single_column(level: int) -> str:
+    """Build a single braille character with both dot columns filled together.
+
+    Used for a single-value vertical bar (e.g. one disk's I/O throughput).
+    Level 0-4, each level fills one row across both dot columns (2 dots per row).
+    """
+    clamped = max(0, min(4, level))
+    code = 0
+    for row in range(4):
+        if row >= 4 - clamped:
+            code |= LEFT_DOTS[row] | RIGHT_DOTS[row]
+    return chr(0x2800 + code)
+
+
+def io_level(bytes_per_sec: float) -> int:
+    """Map bytes/sec to a 0..4 level on a log scale.
+
+    0          -> 0 (idle)
+    1 B/s  – 1 MB/s   -> 1 (any activity)
+    1 MB/s – 100 MB/s -> 2 (moderate)
+    100 MB/s – 1 GB/s -> 3 (high)
+    1 GB/s+           -> 4 (saturating)
+    """
+    if bytes_per_sec <= 0:
+        return 0
+    if bytes_per_sec < 1_000_000:
+        return 1
+    if bytes_per_sec < 100_000_000:
+        return 2
+    if bytes_per_sec < 1_000_000_000:
+        return 3
+    return 4
 
 
 def read_cpu_counters(path: str = "/proc/stat") -> dict[str, tuple[int, ...]]:
@@ -316,6 +387,8 @@ def collect_gpu_levels(config: Config) -> GpuSnapshot:
 
 
 _KIB_PER_GIB = 1024 * 1024
+_BYTES_PER_GB = 1024 * 1024 * 1024
+_BYTES_PER_TB = 1024 * _BYTES_PER_GB
 
 
 def _format_gib(kib: int, decimals: int = 0) -> str:
@@ -326,6 +399,15 @@ def _format_gib(kib: int, decimals: int = 0) -> str:
         return f"{value}G"
     whole, fraction = divmod(value, scale)
     return f"{whole}.{fraction:0{decimals}d}G"
+
+
+def _format_bytes_capacity(data_bytes: int) -> str:
+    """Format bytes auto-scaling between GB and TB, e.g. "355G" or "1.8T"."""
+    if data_bytes >= _BYTES_PER_TB:
+        tb = data_bytes / _BYTES_PER_TB
+        return f"{tb:.1f}T"
+    gb = (data_bytes + _BYTES_PER_GB // 2) // _BYTES_PER_GB
+    return f"{gb}G"
 
 
 def read_meminfo(path: str = "/proc/meminfo") -> dict[str, int]:
@@ -396,10 +478,153 @@ def collect_memory(path: str = "/proc/meminfo") -> MemorySnapshot | None:
     )
 
 
+_SECTOR_SIZE = 512
+
+
+def _read_disk_stat(path: str) -> tuple[int, int] | None:
+    """Read (sectors_read, sectors_written) from a /sys/block/<dev>/stat file.
+
+    Format: reads_completed reads_merged sectors_read ms_reading
+            writes_completed writes_merged sectors_written ms_writing
+            ios_in_progress ms_doing_io weighted_ms_doing_io
+    """
+    try:
+        with open(path, encoding="ascii", errors="replace") as handle:
+            fields = handle.read().split()
+        if len(fields) < 7:
+            return None
+        sectors_read = int(fields[2])
+        sectors_written = int(fields[6])
+        return (sectors_read, sectors_written)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+_VIRTUAL_DEVICE_PREFIXES = ("loop", "ram", "zram")
+
+
+def _list_block_devices() -> list[str]:
+    """List whole block device names from /sys/block (excludes partitions).
+
+    Filters out virtual devices (loop, ram, zram).
+    """
+    try:
+        devices = sorted(os.listdir("/sys/block"))
+    except OSError:
+        return []
+    return [
+        d
+        for d in devices
+        if not any(d.startswith(prefix) for prefix in _VIRTUAL_DEVICE_PREFIXES)
+    ]
+
+
+def _read_disk_capacity(path: str) -> tuple[int, int] | None:
+    """Read (used_bytes, total_bytes) via statvfs on the given path."""
+    try:
+        st = os.statvfs(path)
+        total = st.f_blocks * st.f_frsize
+        free = st.f_bfree * st.f_frsize
+        if total <= 0:
+            return None
+        return (total - free, total)
+    except OSError:
+        return None
+
+
+def collect_disk(
+    config: Config,
+    sample_ms: int,
+    devices_filter: list[str] | None = None,
+    capacity_path: str = "/",
+) -> DiskSnapshot:
+    """Collect disk capacity and per-device I/O throughput levels.
+
+    I/O counters are read from /sys/block/<dev>/stat, sampled twice over
+    sample_ms. Throughput is mapped to 0..4 levels on a log scale.
+    """
+    debug_lines: list[str] = []
+
+    # Capacity
+    capacity = _read_disk_capacity(capacity_path)
+    cap_used: int | None = None
+    cap_total: int | None = None
+    if capacity is not None:
+        cap_used, cap_total = capacity
+        debug_lines.append(
+            f"disk capacity: used={cap_used} total={cap_total} path={capacity_path}"
+        )
+
+    # Per-device I/O
+    all_devices = _list_block_devices()
+    if devices_filter is not None:
+        devices = [d for d in all_devices if d in devices_filter]
+    else:
+        devices = all_devices
+
+    io_snapshots: list[DiskIoSnapshot] = []
+
+    if devices:
+        # First sample
+        first: dict[str, tuple[int, int]] = {}
+        for dev in devices:
+            stat_path = os.path.join("/sys/block", dev, "stat")
+            result = _read_disk_stat(stat_path)
+            if result is not None:
+                first[dev] = result
+
+        if first:
+            time.sleep(sample_ms / 1000.0)
+            interval_sec = sample_ms / 1000.0
+
+            # Second sample and compute deltas
+            for dev in devices:
+                if dev not in first:
+                    continue
+                stat_path = os.path.join("/sys/block", dev, "stat")
+                result = _read_disk_stat(stat_path)
+                if result is None:
+                    continue
+
+                prev_read, prev_write = first[dev]
+                curr_read, curr_write = result
+
+                read_delta = max(0, curr_read - prev_read) * _SECTOR_SIZE
+                write_delta = max(0, curr_write - prev_write) * _SECTOR_SIZE
+
+                read_bps = read_delta / interval_sec
+                write_bps = write_delta / interval_sec
+
+                read_level = io_level(read_bps)
+                write_level = io_level(write_bps)
+
+                io_snapshots.append(
+                    DiskIoSnapshot(
+                        device=dev,
+                        read_level=read_level,
+                        write_level=write_level,
+                        read_bps=read_bps,
+                        write_bps=write_bps,
+                    )
+                )
+                debug_lines.append(
+                    f"disk {dev}: read={read_bps:.0f}B/s ({read_level}) "
+                    f"write={write_bps:.0f}B/s ({write_level})"
+                )
+
+    return DiskSnapshot(
+        capacity_used_bytes=cap_used,
+        capacity_total_bytes=cap_total,
+        io=tuple(io_snapshots),
+        debug_lines=tuple(debug_lines),
+    )
+
+
 def render(
     config: Config,
     cpu_levels: Sequence[int],
     memory: MemorySnapshot | None,
+    disk: DiskSnapshot | None,
     gpu: GpuSnapshot,
 ) -> str:
     segments: list[str] = []
@@ -426,6 +651,17 @@ def render(
         thp = _format_gib(memory.thp_kib, decimals=1)
         segments.append(f"THP:{thp}")
 
+    if config.disk_enabled and disk is not None:
+        if disk.capacity_used_bytes is not None and disk.capacity_total_bytes is not None:
+            used_str = _format_bytes_capacity(disk.capacity_used_bytes)
+            total_str = _format_bytes_capacity(disk.capacity_total_bytes)
+            segments.append(f"DISK:{used_str}/{total_str}")
+
+        for io in disk.io:
+            r_bar = chart_single_column(io.read_level)
+            w_bar = chart_single_column(io.write_level)
+            segments.append(f"{io.device}:R{r_bar}W{w_bar}")
+
     gpu_segments = (
         f"LOAD:{chart_vertical(gpu.load_levels)}",
         f"MEM:{chart_vertical(gpu.mem_levels)}",
@@ -441,16 +677,29 @@ def main() -> int:
     memory = collect_memory() if config.ram_enabled else None
     gpu = collect_gpu_levels(config)
 
-    if config.debug and gpu.debug_lines:
-        for line in gpu.debug_lines:
-            print(line, file=sys.stderr)
+    disk: DiskSnapshot | None = None
+    if config.disk_enabled:
+        disk = collect_disk(
+            config,
+            sample_ms=config.cpu_sample_ms,
+            devices_filter=list(config.disk_devices) if config.disk_devices else None,
+            capacity_path=config.disk_path,
+        )
+
+    if config.debug:
+        if gpu.debug_lines:
+            for line in gpu.debug_lines:
+                print(line, file=sys.stderr)
+        if disk is not None and disk.debug_lines:
+            for line in disk.debug_lines:
+                print(line, file=sys.stderr)
 
     if config.cpu_enabled:
         cpu_levels = collect_cpu_levels(config.cpu_sample_ms)
     else:
         cpu_levels = []
 
-    line = render(config, cpu_levels, memory, gpu)
+    line = render(config, cpu_levels, memory, disk, gpu)
     # Emit UTF-8 directly so the output does not depend on the locale.
     sys.stdout.buffer.write(line.encode("utf-8") + b"\n")
     return 0

@@ -1,11 +1,11 @@
 # fourlines
 
-Compact CPU/GPU status for the 4-GPU Mac Pro, designed for `tmux status-right`.
+Compact CPU/GPU/disk status for the 4-GPU Mac Pro, designed for `tmux status-right`.
 
-`fourlines.py` prints one line with bracketed groups and text memory metrics:
+`fourlines.py` prints one line with bracketed groups, text memory metrics, and per-device disk I/O:
 
 ```
-CPU:[<bars>] RAM:<used>/<total> ANON:<anon> MMAP:<mapped> HUGETLB:<used>/<total> THP:<thp> GPU:[LOAD:<chart>|MEM:<chart>|TEMP:<chart>]
+CPU:[<bars>] RAM:<used>/<total> ANON:<anon> MMAP:<mapped> HUGETLB:<used>/<total> THP:<thp> DISK:<used>/<total> <dev>:R<bar>W<bar> ... GPU:[LOAD:<chart>|MEM:<chart>|TEMP:<chart>]
 ```
 
 ## CPU
@@ -56,6 +56,27 @@ are rounded to whole GiB; single-value metrics use one decimal place.
 
 Set `FOUR_LINES_RAM=0` to hide all memory metrics.
 
+## Disk
+
+`DISK` shows used/total capacity of the filesystem at `FOUR_LINES_DISK_PATH`
+(default `/`), auto-scaling between GB and TB (e.g. `355G` or `1.8T`).
+
+Per-device I/O throughput is shown as `<dev>:R<bar>W<bar>` for each block
+device found in `/sys/block` (virtual devices like `loop`, `ram`, `zram` are
+excluded). Each bar is a single braille character on a log scale:
+
+| Level | Throughput     |
+|-------|----------------|
+| 0     | idle           |
+| 1     | < 1 MB/s       |
+| 2     | 1–100 MB/s     |
+| 3     | 100 MB/s–1 GB/s|
+| 4     | > 1 GB/s       |
+
+Counters are read from `/sys/block/<dev>/stat` (512-byte sectors), sampled
+twice over the CPU sample window. Set `FOUR_LINES_DISK=0` to hide all disk
+metrics, or `FOUR_LINES_DISK_DEVICES=sda,nvme0n1` to show only specific devices.
+
 ## Usage
 
 ```sh
@@ -78,6 +99,9 @@ No third-party packages are required; Python 3.10+ is needed.
 |----------|---------|---------|
 | `FOUR_LINES_CPU` | `1` | Set to `0` to hide the CPU chart |
 | `FOUR_LINES_RAM` | `1` | Set to `0` to hide all memory text |
+| `FOUR_LINES_DISK` | `1` | Set to `0` to hide disk capacity and I/O |
+| `FOUR_LINES_DISK_DEVICES` | (all) | Comma-separated block devices to show (e.g. `sda,nvme0n1`) |
+| `FOUR_LINES_DISK_PATH` | `/` | Path for disk capacity statvfs |
 | `FOUR_LINES_CPU_SAMPLE_MS` | `200` | CPU sampling window in milliseconds |
 | `FOUR_LINES_TEMP_MIN` | `30` | Temperature mapped to an empty bar |
 | `FOUR_LINES_TEMP_MAX` | `100` | Temperature mapped to a full bar |
