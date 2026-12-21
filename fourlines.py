@@ -3,7 +3,7 @@
 
 Stdlib-only Python implementation with text memory and disk segments:
 
-    CPU:[<bars>] RAM:<used>/<total> ANON:<anon> MMAP:<mapped> HUGETLB:<used>/<total> THP:<thp> DISK:<used>/<total> <dev>:R<bar>W<bar> ... GPU:[...]
+    CPU:[<bars>] RAM:<used>/<total> ANON:<anon> MMAP:<mapped> HUGETLB:<used>/<total> THP:<thp> DISK:<used>/<total> <dev>:R<bar>W<bar> ... GPU:[LOAD:...|MEM:...|TEMP:...|CLK:<levels>]
 
 RAM uses `MemTotal - MemAvailable` and is shown in GiB. ANON is `AnonPages`.
 MMAP is the system-wide `Mapped` value from /proc/meminfo (file-backed
@@ -20,6 +20,8 @@ character), filled from the bottom across 4 dot rows (0-4 levels).
 
 GPU: one vertical braille column per AMD GPU (card0..card3), 2 GPUs per
 braille character, filled from the bottom across 4 dot rows (0-4 levels).
+CLK shows the active DPM sclk level (0-8) as a single digit per GPU, parsed
+from pp_dpm_sclk (the line marked '*'). '-' if unavailable.
 All values come from sysfs, so no root is needed.
 
 Tunables (environment variables):
@@ -107,6 +109,7 @@ class GpuSnapshot:
     load_levels: tuple[int, ...]
     mem_levels: tuple[int, ...]
     temp_levels: tuple[int, ...]
+    clk_levels: tuple[int | None, ...]
     debug_lines: tuple[str, ...]
 
 
@@ -317,6 +320,25 @@ def _read_int(path: str, default: int = 0) -> int:
         return default
 
 
+def _read_dpm_sclk_level(path: str) -> int | None:
+    """Read the active DPM sclk level from pp_dpm_sclk (the line marked '*').
+
+    Format: '0: 999Mhz \\n1: 1000Mhz \\n...6: 1608Mhz *\\n...'
+    Returns the level number (0-8) or None if unavailable.
+    """
+    try:
+        with open(path, encoding="ascii", errors="replace") as handle:
+            for line in handle:
+                if "*" in line:
+                    # Line looks like: '6: 1608Mhz *'
+                    match = re.match(r"\s*(\d+):", line)
+                    if match:
+                        return int(match.group(1))
+    except OSError:
+        pass
+    return None
+
+
 def _hwmon_path(device: str) -> str:
     """Return the first hwmon directory, or a literal path that will fail."""
     matches = sorted(glob.glob(os.path.join(device, "hwmon", "hwmon*")))
@@ -329,6 +351,7 @@ def collect_gpu_levels(config: Config) -> GpuSnapshot:
     load_levels: list[int] = []
     mem_levels: list[int] = []
     temp_levels: list[int] = []
+    clk_levels: list[int | None] = []
     debug_lines: list[str] = []
     dots = 4
 
@@ -344,6 +367,7 @@ def collect_gpu_levels(config: Config) -> GpuSnapshot:
         vram_total = _read_int(os.path.join(device, "mem_info_vram_total"))
         temp_raw = _read_int(os.path.join(hwmon, config.temp_sensor))
         temp = _trunc_div(temp_raw, 1000)
+        clk_level = _read_dpm_sclk_level(os.path.join(device, "pp_dpm_sclk"))
 
         if vram_total > 0:
             mempct = _trunc_div(vram_used * 100, vram_total)
@@ -372,7 +396,11 @@ def collect_gpu_levels(config: Config) -> GpuSnapshot:
         load_levels.append(load_level)
         mem_levels.append(mem_level)
         temp_levels.append(temp_level)
-        debug_lines.append(f"{card} load={busy}% mem={mempct}% temp={temp}C")
+        clk_levels.append(clk_level)
+        clk_str = str(clk_level) if clk_level is not None else "-"
+        debug_lines.append(
+            f"{card} load={busy}% mem={mempct}% temp={temp}C clk={clk_str}"
+        )
 
         # Braille charts are only 4 dot rows tall.
         if len(load_levels) >= 4:
@@ -382,6 +410,7 @@ def collect_gpu_levels(config: Config) -> GpuSnapshot:
         load_levels=tuple(load_levels),
         mem_levels=tuple(mem_levels),
         temp_levels=tuple(temp_levels),
+        clk_levels=tuple(clk_levels),
         debug_lines=tuple(debug_lines),
     )
 
@@ -662,11 +691,19 @@ def render(
             w_bar = chart_single_column(io.write_level)
             segments.append(f"{io.device}:R{r_bar}W{w_bar}")
 
-    gpu_segments = (
+    gpu_segments: list[str] = [
         f"LOAD:{chart_vertical(gpu.load_levels)}",
         f"MEM:{chart_vertical(gpu.mem_levels)}",
         f"TEMP:{chart_vertical(gpu.temp_levels)}",
-    )
+    ]
+
+    # CLK: single digit per GPU (0-8), '-' if unavailable.
+    if gpu.clk_levels:
+        clk_str = "".join(
+            str(level) if level is not None else "-" for level in gpu.clk_levels
+        )
+        gpu_segments.append(f"CLK:{clk_str}")
+
     segments.append("GPU:[" + "|".join(gpu_segments) + "]")
 
     return " ".join(segments)
