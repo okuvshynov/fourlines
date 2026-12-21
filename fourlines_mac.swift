@@ -3,7 +3,7 @@
 // fourlines_mac.swift — compact CPU/GPU/memory status for Apple Silicon, tmux status-right.
 //
 // Output format:
-//   CPU:[<P bars>|<E bars>] MEM:<used>/<total> ANON:<anon> WIRED:<wired> COMP:<comp> GPU:<bar>
+//   CPU:[<P bars>|<E bars>] MEM:<used>/<total> ANON:<anon> WIRED:<wired> COMP:<comp> DISK:<used>/<total> R:<bar> W:<bar> GPU:<bar>
 //
 // CPU: one vertical braille column per core (2 cores per braille character),
 //      filled from the bottom across 4 dot rows (0-4 levels).
@@ -15,10 +15,14 @@
 // ANON: anonymous pages (app heap/stack — closest to Linux RSS).
 // WIRED: wired-down (non-pageable) memory.
 // COMP: compressed memory in the compressor.
+// DISK: used/total capacity of the data volume (auto-scales GB/TB).
+// R/W:  disk read/write throughput as single braille characters on a log
+//       scale: 0=idle, 1=any activity, 2=>1MB/s, 3=>100MB/s, 4=>1GB/s.
 //
 // Tunables (environment variables):
 //   FOUR_LINES_CPU            set to 0 to hide the CPU chart (default 1)
 //   FOUR_LINES_MEM            set to 0 to hide all memory text (default 1)
+//   FOUR_LINES_DISK           set to 0 to hide disk capacity and I/O (default 1)
 //   FOUR_LINES_CPU_SAMPLE_MS  CPU sampling window in milliseconds (default 200)
 //   FOUR_LINES_DEBUG          set to 1 to dump raw values to stderr
 
@@ -308,9 +312,93 @@ class MemoryMonitor {
     }
 }
 
+// MARK: - Disk monitoring
+
+struct DiskCapacity {
+    let usedBytes: UInt64
+    let totalBytes: UInt64
+}
+
+class DiskMonitor {
+    /// Read capacity of the data volume via statfs.
+    func readCapacity() -> DiskCapacity? {
+        var stats = statfs()
+        guard statfs("/System/Volumes/Data", &stats) == 0 else { return nil }
+        let blockSize = UInt64(stats.f_bsize)
+        let total = UInt64(stats.f_blocks) * blockSize
+        let free = UInt64(stats.f_bfree) * blockSize
+        guard total > 0 else { return nil }
+        return DiskCapacity(usedBytes: total - free, totalBytes: total)
+    }
+
+    /// Read cumulative disk I/O counters from IOBlockStorageDriver statistics.
+    /// Sums across all drivers. Returns (bytesRead, bytesWritten) or nil.
+    func readIOCounters() -> (read: UInt64, write: UInt64)? {
+        var iterator = io_iterator_t()
+        let result = IOServiceGetMatchingServices(
+            kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"), &iterator
+        )
+        guard result == kIOReturnSuccess else { return nil }
+        defer { IOObjectRelease(iterator) }
+
+        var totalRead: UInt64 = 0
+        var totalWrite: UInt64 = 0
+        var found = false
+
+        while case let entry = IOIteratorNext(iterator), entry != 0 {
+            defer { IOObjectRelease(entry) }
+            var properties: Unmanaged<CFMutableDictionary>? = nil
+            guard IORegistryEntryCreateCFProperties(
+                entry, &properties, kCFAllocatorDefault, 0
+            ) == kIOReturnSuccess,
+                let props = properties?.takeRetainedValue() as? [String: Any],
+                let stats = props["Statistics"] as? [String: Any]
+            else { continue }
+
+            let bytesRead = (stats["Bytes (Read)"] as? NSNumber)?.uint64Value ?? 0
+            let bytesWritten = (stats["Bytes (Write)"] as? NSNumber)?.uint64Value ?? 0
+            if bytesRead > 0 || bytesWritten > 0 { found = true }
+            totalRead += bytesRead
+            totalWrite += bytesWritten
+        }
+
+        return found ? (totalRead, totalWrite) : nil
+    }
+
+    /// Sample I/O counters twice and return log-scale levels (0...4) for read/write.
+    func sampleIOLevels(sampleMs: Int) -> (read: Int, write: Int)? {
+        guard let first = readIOCounters() else { return nil }
+        usleep(useconds_t(sampleMs * 1000))
+        guard let second = readIOCounters() else { return nil }
+
+        let intervalSec = Double(sampleMs) / 1000.0
+        let readDelta = second.read >= first.read ? second.read - first.read : 0
+        let writeDelta = second.write >= first.write ? second.write - first.write : 0
+        let readBps = Double(readDelta) / intervalSec
+        let writeBps = Double(writeDelta) / intervalSec
+
+        return (ioLevel(readBps), ioLevel(writeBps))
+    }
+}
+
+/// Map bytes/sec to a 0...4 level on a log scale.
+///   0          → 0 (idle)
+///   1 B/s  – 1 MB/s   → 1 (any activity)
+///   1 MB/s – 100 MB/s → 2 (moderate)
+///   100 MB/s – 1 GB/s → 3 (high)
+///   1 GB/s+           → 4 (saturating)
+func ioLevel(_ bytesPerSec: Double) -> Int {
+    if bytesPerSec <= 0 { return 0 }
+    if bytesPerSec < 1_000_000 { return 1 }
+    if bytesPerSec < 100_000_000 { return 2 }
+    if bytesPerSec < 1_000_000_000 { return 3 }
+    return 4
+}
+
 // MARK: - Formatting
 
 let BYTES_PER_GB = 1024.0 * 1024.0 * 1024.0
+let BYTES_PER_TB = 1024.0 * BYTES_PER_GB
 
 /// Format bytes as whole GB, e.g. "38G".
 func formatGB(_ bytes: UInt64) -> String {
@@ -324,11 +412,22 @@ func formatGB1(_ bytes: UInt64) -> String {
     return String(format: "%.1fG", gb)
 }
 
+/// Format bytes auto-scaling between GB and TB, e.g. "355G" or "1.8T".
+func formatCapacity(_ bytes: UInt64) -> String {
+    if bytes >= UInt64(BYTES_PER_TB) {
+        let tb = Double(bytes) / BYTES_PER_TB
+        return String(format: "%.1fT", tb)
+    }
+    let gb = (Double(bytes) + BYTES_PER_GB / 2) / BYTES_PER_GB
+    return "\(Int(gb))G"
+}
+
 // MARK: - Configuration
 
 struct Config {
     let cpuEnabled: Bool
     let memEnabled: Bool
+    let diskEnabled: Bool
     let cpuSampleMs: Int
     let debug: Bool
 
@@ -343,6 +442,7 @@ struct Config {
         return Config(
             cpuEnabled: (env["FOUR_LINES_CPU"] ?? "1") != "0",
             memEnabled: (env["FOUR_LINES_MEM"] ?? "1") != "0",
+            diskEnabled: (env["FOUR_LINES_DISK"] ?? "1") != "0",
             cpuSampleMs: sampleMs,
             debug: (env["FOUR_LINES_DEBUG"] ?? "0") == "1"
         )
@@ -408,6 +508,24 @@ if config.memEnabled {
         segments.append("COMP:\(formatGB1(mem.compressedBytes))")
         if config.debug {
             let debugStr = "mem: active=\(mem.activeBytes) wired=\(mem.wiredBytes) compressed=\(mem.compressedBytes) anon=\(mem.anonymousBytes) fileBacked=\(mem.fileBackedBytes) total=\(mem.totalBytes)\n"
+            FileHandle.standardError.write(Data(debugStr.utf8))
+        }
+    }
+}
+
+// Disk — capacity text + log-scale read/write I/O bars.
+if config.diskEnabled {
+    let monitor = DiskMonitor()
+    if let capacity = monitor.readCapacity() {
+        segments.append(
+            "DISK:\(formatCapacity(capacity.usedBytes))/\(formatCapacity(capacity.totalBytes))"
+        )
+    }
+    if let io = monitor.sampleIOLevels(sampleMs: config.cpuSampleMs) {
+        segments.append("R:\(chartSingleColumn(io.read))")
+        segments.append("W:\(chartSingleColumn(io.write))")
+        if config.debug {
+            let debugStr = "disk io: readLevel=\(io.read) writeLevel=\(io.write)\n"
             FileHandle.standardError.write(Data(debugStr.utf8))
         }
     }
