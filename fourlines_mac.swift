@@ -20,6 +20,8 @@
 //       scale: 0=idle, 1=any activity, 2=>1MB/s, 3=>100MB/s, 4=>1GB/s.
 // ETH/WIFI: network rx(↓)/tx(↑) throughput per interface, same log scale
 //       as disk I/O. Interfaces are configurable via FOUR_LINES_NET_INTERFACES.
+// Spinner: a braille dot that rotates on each refresh, so the line doesn't
+//       look frozen when no values change.
 //
 // Tunables (environment variables):
 //   FOUR_LINES_CPU            set to 0 to hide the CPU chart (default 1)
@@ -28,6 +30,7 @@
 //   FOUR_LINES_NET            set to 0 to hide network throughput (default 1)
 //   FOUR_LINES_NET_INTERFACES comma-separated interface:label pairs
 //                             (default "en0:ETH,en1:WIFI")
+//   FOUR_LINES_SPINNER        set to 0 to hide the refresh spinner (default 1)
 //   FOUR_LINES_CPU_SAMPLE_MS  CPU sampling window in milliseconds (default 200)
 //   FOUR_LINES_DEBUG          set to 1 to dump raw values to stderr
 
@@ -480,6 +483,41 @@ class NetworkMonitor {
     }
 }
 
+// MARK: - Refresh spinner
+
+/// Braille dot bit values, indexed by dot number (1-8).
+/// Layout: 1 4 / 2 5 / 3 6 / 7 8
+let SPINNER_DOT_BITS: [UInt32] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80]
+
+/// Perimeter order clockwise from top-left: dot1→dot4→dot5→dot6→dot8→dot7→dot3→dot2.
+/// Values are indices into SPINNER_DOT_BITS (0-based).
+let SPINNER_PERIMETER: [Int] = [0, 3, 4, 5, 7, 6, 2, 1]
+
+/// Generate spinner frames for a "snake" of `length` dots rotating clockwise
+/// around the braille character perimeter.
+func generateSpinnerFrames(length: Int) -> [Character] {
+    var frames: [Character] = []
+    for start in 0..<SPINNER_PERIMETER.count {
+        var code: UInt32 = 0
+        for offset in 0..<length {
+            let pos = (start + offset) % SPINNER_PERIMETER.count
+            code |= SPINNER_DOT_BITS[SPINNER_PERIMETER[pos]]
+        }
+        frames.append(Character(UnicodeScalar(0x2800 + code)!))
+    }
+    return frames
+}
+
+/// 4-dot snake frames: ⠹ ⢸ ⣰ ⣤ ⣆ ⡇ ⠏ ⠛
+let SPINNER_FRAMES = generateSpinnerFrames(length: 4)
+
+/// Pick the current spinner frame based on the current time, so the frame
+/// advances each time the status line refreshes.
+func currentSpinnerFrame() -> Character {
+    let frame = Int(Date().timeIntervalSince1970) % SPINNER_FRAMES.count
+    return SPINNER_FRAMES[frame]
+}
+
 // MARK: - Formatting
 
 let BYTES_PER_GB = 1024.0 * 1024.0 * 1024.0
@@ -515,6 +553,7 @@ struct Config {
     let diskEnabled: Bool
     let netEnabled: Bool
     let netInterfaces: [NetInterface]
+    let spinnerEnabled: Bool
     let cpuSampleMs: Int
     let debug: Bool
 
@@ -546,6 +585,7 @@ struct Config {
             diskEnabled: (env["FOUR_LINES_DISK"] ?? "1") != "0",
             netEnabled: (env["FOUR_LINES_NET"] ?? "1") != "0",
             netInterfaces: netInterfaces,
+            spinnerEnabled: (env["FOUR_LINES_SPINNER"] ?? "1") != "0",
             cpuSampleMs: sampleMs,
             debug: (env["FOUR_LINES_DEBUG"] ?? "0") == "1"
         )
@@ -657,5 +697,8 @@ if let gpuLevel = gpuMonitor.readLevel() {
 }
 
 // Emit UTF-8 directly so output does not depend on locale.
-let line = segments.joined(separator: " ")
+var line = segments.joined(separator: " ")
+if config.spinnerEnabled {
+    line = "\(currentSpinnerFrame()) \(line)"
+}
 FileHandle.standardOutput.write(Data((line + "\n").utf8))
