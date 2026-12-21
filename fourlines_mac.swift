@@ -1,0 +1,427 @@
+#!/usr/bin/env swift
+
+// fourlines_mac.swift — compact CPU/GPU/memory status for Apple Silicon, tmux status-right.
+//
+// Output format:
+//   CPU:[<P bars>|<E bars>] MEM:<used>/<total> ANON:<anon> WIRED:<wired> COMP:<comp> GPU:<bar>
+//
+// CPU: one vertical braille column per core (2 cores per braille character),
+//      filled from the bottom across 4 dot rows (0-4 levels).
+//      Performance cores and Efficiency cores are shown in separate groups,
+//      divided by a | separator.
+// GPU: one braille character, both dot columns filled together (2 dots per row,
+//      0-4 levels) representing GPU utilization.
+// MEM:  used/total physical memory (used = active + wired + compressed).
+// ANON: anonymous pages (app heap/stack — closest to Linux RSS).
+// WIRED: wired-down (non-pageable) memory.
+// COMP: compressed memory in the compressor.
+//
+// Tunables (environment variables):
+//   FOUR_LINES_CPU            set to 0 to hide the CPU chart (default 1)
+//   FOUR_LINES_MEM            set to 0 to hide all memory text (default 1)
+//   FOUR_LINES_CPU_SAMPLE_MS  CPU sampling window in milliseconds (default 200)
+//   FOUR_LINES_DEBUG          set to 1 to dump raw values to stderr
+
+import Foundation
+import Darwin
+import IOKit
+
+// MARK: - Braille rendering
+
+// Braille dot masks for the 4 rows, left and right column of a character.
+// Row 0: dot 1 / dot 4, row 1: dot 2 / dot 5,
+// row 2: dot 3 / dot 6, row 3: dot 7 / dot 8.
+let LEFT_DOTS: [UInt32] = [1, 2, 4, 64]
+let RIGHT_DOTS: [UInt32] = [8, 16, 32, 128]
+
+/// Build a vertical bar chart, two items per braille character.
+/// Each item gets one braille dot column filled from the bottom up.
+/// Levels are clamped to 0...4 dots.
+func chartVertical(_ levels: [Int]) -> String {
+    var chars: [Character] = []
+    var index = 0
+    while index < levels.count {
+        var code: UInt32 = 0
+        for offset in 0..<2 {
+            if index + offset >= levels.count { break }
+            let level = max(0, min(4, levels[index + offset]))
+            let dots = offset == 0 ? LEFT_DOTS : RIGHT_DOTS
+            for row in 0..<4 {
+                // Fill from the bottom dot row upward.
+                if row >= 4 - level {
+                    code |= dots[row]
+                }
+            }
+        }
+        chars.append(Character(UnicodeScalar(0x2800 + code)!))
+        index += 2
+    }
+    return String(chars)
+}
+
+/// Build a single braille character where both columns are filled together.
+/// Used for a single-value vertical bar (e.g. one GPU).
+/// Level 0-4, each level fills one row across both dot columns (2 dots per row).
+func chartSingleColumn(_ level: Int) -> String {
+    let clamped = max(0, min(4, level))
+    var code: UInt32 = 0
+    for row in 0..<4 {
+        if row >= 4 - clamped {
+            code |= LEFT_DOTS[row] | RIGHT_DOTS[row]
+        }
+    }
+    return String(Character(UnicodeScalar(0x2800 + code)!))
+}
+
+// MARK: - Core topology detection
+
+enum CoreType: Int {
+    case unknown = -1
+    case efficiency = 1
+    case performance = 2
+}
+
+/// Detect core types by walking the IORegistry device tree.
+/// Returns a map of core ID (0..<numCPUs) to CoreType.
+func detectCoreTypes() -> [Int: CoreType] {
+    var result: [Int: CoreType] = [:]
+
+    /// Recursively walk an IORegistry plane looking for CPU entries.
+    func walk(_ entry: io_registry_entry_t, plane: UnsafePointer<CChar>?, depth: Int) {
+        if depth > 4 { return }
+
+        var name = [CChar](repeating: 0, count: 128)
+        IORegistryEntryGetName(entry, &name)
+        let nameStr = String(cString: name)
+
+        if nameStr.lowercased().contains("cpu") || nameStr.lowercased().contains("core") {
+            var properties: Unmanaged<CFMutableDictionary>? = nil
+            if IORegistryEntryCreateCFProperties(
+                entry, &properties, kCFAllocatorDefault, 0
+            ) == kIOReturnSuccess,
+                let props = properties?.takeRetainedValue() as? [String: Any]
+            {
+                var coreType: CoreType = .unknown
+
+                if let rawType = props["cluster-type"] as? Data,
+                   let typeStr = String(data: rawType, encoding: .utf8)?
+                       .trimmingCharacters(in: .whitespacesAndNewlines),
+                   let firstChar = typeStr.first
+                {
+                    switch firstChar {
+                    case "E": coreType = .efficiency
+                    case "P": coreType = .performance
+                    default: break
+                    }
+                }
+
+                var cpuId: Int = -1
+                if let idData = props["cpu-id"] as? Data {
+                    cpuId = idData.withUnsafeBytes { Int($0.load(as: Int32.self)) }
+                }
+
+                if cpuId >= 0 && coreType != .unknown {
+                    result[cpuId] = coreType
+                }
+            }
+        }
+
+        var iterator = io_iterator_t()
+        if IORegistryEntryGetChildIterator(entry, plane, &iterator) == kIOReturnSuccess {
+            defer { IOObjectRelease(iterator) }
+            var child = IOIteratorNext(iterator)
+            while child != 0 {
+                walk(child, plane: plane, depth: depth + 1)
+                IOObjectRelease(child)
+                child = IOIteratorNext(iterator)
+            }
+        }
+    }
+
+    // Try IODeviceTreePlane first (most reliable on Apple Silicon).
+    let rootEntry = IORegistryGetRootEntry(kIOMainPortDefault)
+    walk(rootEntry, plane: kIODeviceTreePlane, depth: 0)
+
+    // Fallback: IOServicePlane.
+    if result.isEmpty {
+        walk(rootEntry, plane: kIOServicePlane, depth: 0)
+    }
+
+    return result
+}
+
+// MARK: - CPU monitoring
+
+class CPUMonitor {
+    private(set) var coreCount: Int = 0
+
+    init() {
+        var numCPUs: natural_t = 0
+        var cpuInfo: processor_info_array_t? = nil
+        var numCpuInfo: mach_msg_type_number_t = 0
+        let result = host_processor_info(
+            mach_host_self(), PROCESSOR_CPU_LOAD_INFO,
+            &numCPUs, &cpuInfo, &numCpuInfo
+        )
+        if result == KERN_SUCCESS, let info = cpuInfo {
+            coreCount = Int(numCPUs)
+            vm_deallocate(
+                mach_task_self_,
+                vm_address_t(bitPattern: info),
+                vm_size_t(MemoryLayout<integer_t>.stride * Int(numCpuInfo))
+            )
+        }
+    }
+
+    /// Take a sample, wait, take another, return 0...4 levels per core.
+    func sampleLevels(sampleMs: Int) -> [Int] {
+        guard let first = readTicks() else { return [] }
+        usleep(useconds_t(sampleMs * 1000))
+        guard let second = readTicks() else { return [] }
+
+        let states = Int(CPU_STATE_MAX)
+        let n = min(first.count, second.count) / states
+        var levels: [Int] = []
+        for core in 0..<n {
+            let base = core * states
+            var busy: Int64 = 0
+            var total: Int64 = 0
+            for state in 0..<states {
+                let delta = Int64(second[base + state]) - Int64(first[base + state])
+                total += delta
+                if state != CPU_STATE_IDLE {
+                    busy += delta
+                }
+            }
+            if busy < 0 { busy = 0 }
+            if total < 1 { total = 1 }
+            // Round to nearest of 0...4 dots.
+            let level = Int((busy * 4 + total / 2) / total)
+            levels.append(max(0, min(4, level)))
+        }
+        return levels
+    }
+
+    private func readTicks() -> [Int32]? {
+        var numCPUs: natural_t = 0
+        var cpuInfo: processor_info_array_t? = nil
+        var numCpuInfo: mach_msg_type_number_t = 0
+        let result = host_processor_info(
+            mach_host_self(), PROCESSOR_CPU_LOAD_INFO,
+            &numCPUs, &cpuInfo, &numCpuInfo
+        )
+        guard result == KERN_SUCCESS, let info = cpuInfo else { return nil }
+        defer {
+            vm_deallocate(
+                mach_task_self_,
+                vm_address_t(bitPattern: info),
+                vm_size_t(MemoryLayout<integer_t>.stride * Int(numCpuInfo))
+            )
+        }
+        let totalInts = Int(numCpuInfo)
+        var ticks = [Int32](repeating: 0, count: totalInts)
+        for i in 0..<totalInts {
+            ticks[i] = info[i]
+        }
+        return ticks
+    }
+}
+
+// MARK: - GPU monitoring
+
+class GPUMonitor {
+    /// Returns GPU utilization as 0...4 level, or nil if unavailable.
+    func readLevel() -> Int? {
+        var iterator = io_iterator_t()
+        let result = IOServiceGetMatchingServices(
+            kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &iterator
+        )
+        guard result == kIOReturnSuccess else { return nil }
+        defer { IOObjectRelease(iterator) }
+
+        while case let entry = IOIteratorNext(iterator), entry != 0 {
+            defer { IOObjectRelease(entry) }
+            var properties: Unmanaged<CFMutableDictionary>? = nil
+            guard IORegistryEntryCreateCFProperties(
+                entry, &properties, kCFAllocatorDefault, 0
+            ) == kIOReturnSuccess,
+                let props = properties?.takeRetainedValue() as? [String: Any],
+                let stats = props["PerformanceStatistics"] as? [String: Any]
+            else { continue }
+
+            let utilization: Int? =
+                stats["Device Utilization %"] as? Int
+                ?? stats["GPU Activity(%)"] as? Int
+            if let util = utilization {
+                // Round 0-100% onto 0...4 dots.
+                return max(0, min(4, (util * 4 + 50) / 100))
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - Memory monitoring
+
+struct MemorySnapshot {
+    let totalBytes: UInt64
+    let activeBytes: UInt64
+    let wiredBytes: UInt64
+    let compressedBytes: UInt64
+    let anonymousBytes: UInt64
+    let fileBackedBytes: UInt64
+
+    var usedBytes: UInt64 {
+        activeBytes + wiredBytes + compressedBytes
+    }
+}
+
+class MemoryMonitor {
+    func read() -> MemorySnapshot? {
+        var totalBytes: UInt64 = 0
+        var size = MemoryLayout<UInt64>.size
+        sysctlbyname("hw.memsize", &totalBytes, &size, nil, 0)
+        guard totalBytes > 0 else { return nil }
+
+        var vmInfo = vm_statistics64()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size
+        )
+        let result = withUnsafeMutablePointer(to: &vmInfo) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics64(
+                    mach_host_self(), HOST_VM_INFO64, $0, &count
+                )
+            }
+        }
+        guard result == KERN_SUCCESS else { return nil }
+
+        let page = UInt64(vm_page_size)
+        return MemorySnapshot(
+            totalBytes: totalBytes,
+            activeBytes: UInt64(vmInfo.active_count) * page,
+            wiredBytes: UInt64(vmInfo.wire_count) * page,
+            compressedBytes: UInt64(vmInfo.compressor_page_count) * page,
+            anonymousBytes: UInt64(vmInfo.internal_page_count) * page,
+            fileBackedBytes: UInt64(vmInfo.external_page_count) * page
+        )
+    }
+}
+
+// MARK: - Formatting
+
+let BYTES_PER_GB = 1024.0 * 1024.0 * 1024.0
+
+/// Format bytes as whole GB, e.g. "38G".
+func formatGB(_ bytes: UInt64) -> String {
+    let gb = (Double(bytes) + BYTES_PER_GB / 2) / BYTES_PER_GB
+    return "\(Int(gb))G"
+}
+
+/// Format bytes as GB with one decimal, e.g. "4.6G".
+func formatGB1(_ bytes: UInt64) -> String {
+    let gb = Double(bytes) / BYTES_PER_GB
+    return String(format: "%.1fG", gb)
+}
+
+// MARK: - Configuration
+
+struct Config {
+    let cpuEnabled: Bool
+    let memEnabled: Bool
+    let cpuSampleMs: Int
+    let debug: Bool
+
+    static func fromEnv() -> Config {
+        let env = ProcessInfo.processInfo.environment
+        var sampleMs = 200
+        if let raw = env["FOUR_LINES_CPU_SAMPLE_MS"],
+           let val = Int(raw), val >= 20
+        {
+            sampleMs = val
+        }
+        return Config(
+            cpuEnabled: (env["FOUR_LINES_CPU"] ?? "1") != "0",
+            memEnabled: (env["FOUR_LINES_MEM"] ?? "1") != "0",
+            cpuSampleMs: sampleMs,
+            debug: (env["FOUR_LINES_DEBUG"] ?? "0") == "1"
+        )
+    }
+}
+
+// MARK: - Main
+
+let config = Config.fromEnv()
+var segments: [String] = []
+
+// CPU — split into Performance and Efficiency core groups.
+if config.cpuEnabled {
+    let monitor = CPUMonitor()
+    let levels = monitor.sampleLevels(sampleMs: config.cpuSampleMs)
+    if !levels.isEmpty {
+        let coreTypes = detectCoreTypes()
+
+        var pLevels: [Int] = []
+        var eLevels: [Int] = []
+        var unknownLevels: [Int] = []
+
+        for (coreId, level) in levels.enumerated() {
+            switch coreTypes[coreId] {
+            case .performance:
+                pLevels.append(level)
+            case .efficiency:
+                eLevels.append(level)
+            default:
+                unknownLevels.append(level)
+            }
+        }
+
+        var cpuChart = ""
+        if !pLevels.isEmpty {
+            cpuChart += chartVertical(pLevels)
+        }
+        if !eLevels.isEmpty {
+            if !cpuChart.isEmpty { cpuChart += "|" }
+            cpuChart += chartVertical(eLevels)
+        }
+        if !unknownLevels.isEmpty {
+            if !cpuChart.isEmpty { cpuChart += "|" }
+            cpuChart += chartVertical(unknownLevels)
+        }
+
+        segments.append("CPU:[\(cpuChart)]")
+
+        if config.debug {
+            let debugStr = "cpu: p=\(pLevels.count) e=\(eLevels.count) unknown=\(unknownLevels.count) levels=\(levels)\n"
+            FileHandle.standardError.write(Data(debugStr.utf8))
+        }
+    }
+}
+
+// Memory
+if config.memEnabled {
+    let monitor = MemoryMonitor()
+    if let mem = monitor.read() {
+        segments.append("MEM:\(formatGB(mem.usedBytes))/\(formatGB(mem.totalBytes))")
+        segments.append("ANON:\(formatGB1(mem.anonymousBytes))")
+        segments.append("WIRED:\(formatGB1(mem.wiredBytes))")
+        segments.append("COMP:\(formatGB1(mem.compressedBytes))")
+        if config.debug {
+            let debugStr = "mem: active=\(mem.activeBytes) wired=\(mem.wiredBytes) compressed=\(mem.compressedBytes) anon=\(mem.anonymousBytes) fileBacked=\(mem.fileBackedBytes) total=\(mem.totalBytes)\n"
+            FileHandle.standardError.write(Data(debugStr.utf8))
+        }
+    }
+}
+
+// GPU — single braille character, both columns filled together.
+let gpuMonitor = GPUMonitor()
+if let gpuLevel = gpuMonitor.readLevel() {
+    segments.append("GPU:\(chartSingleColumn(gpuLevel))")
+    if config.debug {
+        FileHandle.standardError.write(Data("gpu level: \(gpuLevel)\n".utf8))
+    }
+}
+
+// Emit UTF-8 directly so output does not depend on locale.
+let line = segments.joined(separator: " ")
+FileHandle.standardOutput.write(Data((line + "\n").utf8))
