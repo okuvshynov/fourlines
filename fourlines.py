@@ -3,13 +3,14 @@
 
 Stdlib-only Python implementation with text memory and disk segments:
 
-    CPU:[<bars>] RAM:<used>/<total> ANON:<anon> MMAP:<mapped> HUGETLB:<used>/<total> THP:<thp> DISK:<used>/<total> <dev>:R<bar>W<bar> ... GPU:[LOAD:...|MEM:...|TEMP:...|CLK:<levels>|PWR:<bars>]
+    CPU:[<bars>] RAM:<used>/<total> ANON:<anon> MMAP:<mapped> CACHE:<cache> HUGETLB:<used>/<total> THP:<thp> DISK:<used>/<total> <dev>:R<bar>W<bar> ... GPU:[LOAD:...|MEM:...|TEMP:...|CLK:<levels>|PWR:<bars>]
 
 RAM uses `MemTotal - MemAvailable` and is shown in GiB. ANON is `AnonPages`.
 MMAP is the system-wide `Mapped` value from /proc/meminfo (file-backed
-mappings). HUGETLB is used/total preallocated hugetlbfs memory. THP is the
-sum of `AnonHugePages`, `ShmemHugePages`, and `FileHugePages`. All memory
-values are shown in GiB.
+mappings). CACHE is the reclaimable filesystem cache: `Buffers + Cached +
+SReclaimable` (matches the "buff/cache" column in `free`). HUGETLB is
+used/total preallocated hugetlbfs memory. THP is the sum of `AnonHugePages`,
+`ShmemHugePages`, and `FileHugePages`. All memory values are shown in GiB.
 
 DISK shows used/total capacity of the root filesystem (or FOUR_LINES_DISK_PATH).
 Per-device I/O throughput is shown as R<bar>W<bar> for each block device,
@@ -124,6 +125,7 @@ class MemorySnapshot:
     available_kib: int
     anon_kib: int
     mapped_kib: int | None
+    cache_kib: int
     hugetlb_total_kib: int
     hugetlb_free_kib: int
     thp_anon_kib: int
@@ -510,6 +512,17 @@ def collect_memory(path: str = "/proc/meminfo") -> MemorySnapshot | None:
     if mapped is not None:
         mapped = max(0, min(total, mapped))
 
+    # Reclaimable cache: page cache + buffers + reclaimable slab.
+    # Matches the "buff/cache" column in `free`. Cached includes Shmem
+    # (tmpfs), which is not truly reclaimable, but the overlap is small
+    # on typical workloads.
+    cache = (
+        max(0, info.get("Buffers", 0))
+        + max(0, info.get("Cached", 0))
+        + max(0, info.get("SReclaimable", 0))
+    )
+    cache = min(total, cache)
+
     hugepage_size = info.get("Hugepagesize", 0)
     hugetlb_total = info.get("Hugetlb")
     if hugetlb_total is None:
@@ -527,6 +540,7 @@ def collect_memory(path: str = "/proc/meminfo") -> MemorySnapshot | None:
         available,
         anon,
         mapped,
+        cache,
         hugetlb_total,
         hugetlb_free,
         thp_anon,
@@ -700,6 +714,9 @@ def render(
         if memory.mapped_kib is not None:
             mapped = _format_gib(memory.mapped_kib, decimals=1)
             segments.append(f"MMAP:{mapped}")
+
+        cache = _format_gib(memory.cache_kib, decimals=1)
+        segments.append(f"CACHE:{cache}")
 
         hugetlb_used = _format_gib(memory.hugetlb_used_kib)
         hugetlb_total = _format_gib(memory.hugetlb_total_kib)

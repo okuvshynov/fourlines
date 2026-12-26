@@ -5,7 +5,7 @@ Compact CPU/GPU/disk status for the 4-GPU Mac Pro, designed for `tmux status-rig
 `fourlines.py` prints one line with bracketed groups, text memory metrics, and per-device disk I/O:
 
 ```
-CPU:[<bars>] RAM:<used>/<total> ANON:<anon> MMAP:<mapped> HUGETLB:<used>/<total> THP:<thp> DISK:<used>/<total> <dev>:R<bar>W<bar> ... GPU:[LOAD:<chart>|MEM:<chart>|TEMP:<chart>|CLK:<levels>|PWR:<chart>]
+CPU:[<bars>] RAM:<used>/<total> ANON:<anon> MMAP:<mapped> CACHE:<cache> HUGETLB:<used>/<total> THP:<thp> DISK:<used>/<total> <dev>:R<bar>W<bar> ... GPU:[LOAD:<chart>|MEM:<chart>|TEMP:<chart>|CLK:<levels>|PWR:<chart>]
 ```
 
 ## CPU
@@ -50,6 +50,10 @@ are rounded to whole GiB; single-value metrics use one decimal place.
 - `ANON` is `AnonPages` (anonymous heap/stack/malloc memory).
 - `MMAP` is the system-wide `Mapped` value from `/proc/meminfo` (file-backed
   mappings). It is not a sum of per-process RSS.
+- `CACHE` is the reclaimable filesystem cache: `Buffers + Cached + SReclaimable`.
+  This matches the "buff/cache" column in `free`. Note that `Cached` includes
+  `Shmem` (tmpfs), which is not truly reclaimable, but the overlap is typically
+  small.
 - `HUGETLB` is used/total preallocated hugetlbfs memory, derived from `Hugetlb`
   (or `HugePages_Total * Hugepagesize`) and `HugePages_Free * Hugepagesize`.
 - `THP` is the total transparent huge-page memory: `AnonHugePages +
