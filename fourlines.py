@@ -3,7 +3,7 @@
 
 Stdlib-only Python implementation with text memory and disk segments:
 
-    CPU:[<bars>] RAM:<used>/<total> ANON:<anon> MMAP:<mapped> HUGETLB:<used>/<total> THP:<thp> DISK:<used>/<total> <dev>:R<bar>W<bar> ... GPU:[LOAD:...|MEM:...|TEMP:...|CLK:<levels>]
+    CPU:[<bars>] RAM:<used>/<total> ANON:<anon> MMAP:<mapped> HUGETLB:<used>/<total> THP:<thp> DISK:<used>/<total> <dev>:R<bar>W<bar> ... GPU:[LOAD:...|MEM:...|TEMP:...|CLK:<levels>|PWR:<bars>]
 
 RAM uses `MemTotal - MemAvailable` and is shown in GiB. ANON is `AnonPages`.
 MMAP is the system-wide `Mapped` value from /proc/meminfo (file-backed
@@ -22,6 +22,9 @@ GPU: one vertical braille column per AMD GPU (card0..card3), 2 GPUs per
 braille character, filled from the bottom across 4 dot rows (0-4 levels).
 CLK shows the active DPM sclk level (0-8) as a single digit per GPU, parsed
 from pp_dpm_sclk (the line marked '*'). '-' if unavailable.
+PWR shows power draw as a vertical braille column per GPU, mapped from
+0 to the GPU's power1_cap (e.g. 200W) onto 0-4 dots. Read from hwmon
+power1_input (microwatts).
 All values come from sysfs, so no root is needed.
 
 Tunables (environment variables):
@@ -110,6 +113,8 @@ class GpuSnapshot:
     mem_levels: tuple[int, ...]
     temp_levels: tuple[int, ...]
     clk_levels: tuple[int | None, ...]
+    power_levels: tuple[int, ...]
+    power_watts: tuple[int | None, ...]
     debug_lines: tuple[str, ...]
 
 
@@ -352,6 +357,8 @@ def collect_gpu_levels(config: Config) -> GpuSnapshot:
     mem_levels: list[int] = []
     temp_levels: list[int] = []
     clk_levels: list[int | None] = []
+    power_levels: list[int] = []
+    power_watts: list[int | None] = []
     debug_lines: list[str] = []
     dots = 4
 
@@ -368,6 +375,14 @@ def collect_gpu_levels(config: Config) -> GpuSnapshot:
         temp_raw = _read_int(os.path.join(hwmon, config.temp_sensor))
         temp = _trunc_div(temp_raw, 1000)
         clk_level = _read_dpm_sclk_level(os.path.join(device, "pp_dpm_sclk"))
+
+        # Power draw in microwatts from hwmon; cap is the GPU's power limit.
+        power_uw_raw = _read_int(os.path.join(hwmon, "power1_input"), default=-1)
+        power_cap_uw = _read_int(os.path.join(hwmon, "power1_cap"), default=0)
+        power_uw: int | None = power_uw_raw if power_uw_raw >= 0 else None
+        power_w: int | None = (
+            _trunc_div(power_uw, 1_000_000) if power_uw is not None else None
+        )
 
         if vram_total > 0:
             mempct = _trunc_div(vram_used * 100, vram_total)
@@ -388,18 +403,29 @@ def collect_gpu_levels(config: Config) -> GpuSnapshot:
                 (temp - config.temp_min) * dots + span // 2, span
             )
 
+        # Power: map 0..power_cap_uw onto 0..dots. No cap → level 0.
+        if power_uw is not None and power_cap_uw > 0:
+            power_level = _trunc_div(power_uw * dots + power_cap_uw // 2, power_cap_uw)
+        else:
+            power_level = 0
+
         # Keep values inside the chart even if sysfs reports something odd.
         load_level = max(0, min(dots, load_level))
         mem_level = max(0, min(dots, mem_level))
         temp_level = max(0, min(dots, temp_level))
+        power_level = max(0, min(dots, power_level))
 
         load_levels.append(load_level)
         mem_levels.append(mem_level)
         temp_levels.append(temp_level)
         clk_levels.append(clk_level)
+        power_levels.append(power_level)
+        power_watts.append(power_w)
         clk_str = str(clk_level) if clk_level is not None else "-"
+        pwr_str = f"{power_w}W" if power_w is not None else "-"
         debug_lines.append(
-            f"{card} load={busy}% mem={mempct}% temp={temp}C clk={clk_str}"
+            f"{card} load={busy}% mem={mempct}% temp={temp}C "
+            f"clk={clk_str} power={pwr_str}"
         )
 
         # Braille charts are only 4 dot rows tall.
@@ -411,6 +437,8 @@ def collect_gpu_levels(config: Config) -> GpuSnapshot:
         mem_levels=tuple(mem_levels),
         temp_levels=tuple(temp_levels),
         clk_levels=tuple(clk_levels),
+        power_levels=tuple(power_levels),
+        power_watts=tuple(power_watts),
         debug_lines=tuple(debug_lines),
     )
 
@@ -703,6 +731,10 @@ def render(
             str(level) if level is not None else "-" for level in gpu.clk_levels
         )
         gpu_segments.append(f"CLK:{clk_str}")
+
+    # PWR: vertical braille column per GPU, 0..power_cap mapped to 0..4 dots.
+    if gpu.power_levels:
+        gpu_segments.append(f"PWR:{chart_vertical(gpu.power_levels)}")
 
     segments.append("GPU:[" + "|".join(gpu_segments) + "]")
 

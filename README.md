@@ -5,7 +5,7 @@ Compact CPU/GPU/disk status for the 4-GPU Mac Pro, designed for `tmux status-rig
 `fourlines.py` prints one line with bracketed groups, text memory metrics, and per-device disk I/O:
 
 ```
-CPU:[<bars>] RAM:<used>/<total> ANON:<anon> MMAP:<mapped> HUGETLB:<used>/<total> THP:<thp> DISK:<used>/<total> <dev>:R<bar>W<bar> ... GPU:[LOAD:<chart>|MEM:<chart>|TEMP:<chart>|CLK:<levels>]
+CPU:[<bars>] RAM:<used>/<total> ANON:<anon> MMAP:<mapped> HUGETLB:<used>/<total> THP:<thp> DISK:<used>/<total> <dev>:R<bar>W<bar> ... GPU:[LOAD:<chart>|MEM:<chart>|TEMP:<chart>|CLK:<levels>|PWR:<chart>]
 ```
 
 ## CPU
@@ -28,7 +28,7 @@ braille character. Each column is filled from the bottom up across the 4 dot
 rows (0–4 levels), giving 2 characters per chart for 4 GPUs.
 
 ```
-CPU:[⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿] GPU:[LOAD:⣿⡇|MEM:⣿⣿|TEMP:⣿⡀]
+CPU:[⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿] GPU:[LOAD:⣿⡇|MEM:⣿⣿|TEMP:⣿⡀|CLK:6666|PWR:⣤⣤]
 ```
 
 Metrics (all read from sysfs, no root needed):
@@ -39,6 +39,7 @@ Metrics (all read from sysfs, no root needed):
 | MEM   | `mem_info_vram_used / mem_info_vram_total` |
 | TEMP  | `hwmon/temp1_input` (edge sensor by default) |
 | CLK   | `pp_dpm_sclk` — active DPM level (0-8) as one digit per GPU, `-` if unavailable |
+| PWR   | `hwmon/power1_input` — power draw mapped from 0 to `power1_cap` (e.g. 200W) onto 0–4 dots |
 
 ## Memory
 
